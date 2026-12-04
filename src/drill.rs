@@ -4,8 +4,8 @@
 //! swallowed: "we could not prove it" is the finding.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -30,11 +30,20 @@ pub fn run_asset(policy: &Policy, asset: &Asset, sk: &SigningKey) -> Result<Outc
     run_with_backend(policy, asset, sk, backend.as_ref())
 }
 
+/// Snapshots dated further than this into the future fail the RPO check.
+const CLOCK_SKEW: i64 = 300;
+/// Restore timeout when no RTO bounds it (or the restore is partial).
+const DEFAULT_RESTORE_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
+
 pub fn run_with_backend(policy: &Policy, asset: &Asset, sk: &SigningKey, backend: &dyn Backend) -> Result<Outcome> {
+    // Hold the asset lock for the whole run: overlapping runs would fork the
+    // chain, and the seed below depends on the chain head.
+    let ledger = Ledger::new(&policy.evidence.dir);
+    let lock = ledger.lock(&asset.name)?;
+    let chain = ledger.next_link(&lock).context("reading ledger head")?;
+
     let started_at = Utc::now();
-    let mut rng = rand::rngs::OsRng;
-    let run_id = format!("{:016x}", rng.next_u64());
-    let seed = rng.next_u64();
+    let run_id = format!("{:016x}", rand::rngs::OsRng.next_u64());
     let mut failures: Vec<String> = Vec::new();
 
     let version = backend.version().unwrap_or_else(|e| {
@@ -55,20 +64,34 @@ pub fn run_with_backend(policy: &Policy, asset: &Asset, sk: &SigningKey, backend
     }
 
     // RPO is judged on the newest snapshot, regardless of which ones we drill.
+    // A snapshot dated in the future (clock skew, or `restic backup --time`)
+    // would otherwise count as "fresh" forever.
     let latest = snapshots.iter().map(|s| s.time).max();
     let age = latest.map(|t| (started_at - t).num_seconds());
-    let rpo_met = age.is_some_and(|a| a <= asset.slo.rpo.as_secs() as i64);
-    if let Some(a) = age {
-        if !rpo_met {
-            failures.push(format!(
-                "RPO missed: newest snapshot is {} old (RPO {})",
-                humantime::format_duration(std::time::Duration::from_secs(a.max(0) as u64)),
-                humantime::format_duration(asset.slo.rpo)
-            ));
-        }
+    let future = age.is_some_and(|a| a < -CLOCK_SKEW);
+    let rpo_met = !future && age.is_some_and(|a| a <= asset.slo.rpo.as_secs() as i64);
+    if future {
+        failures.push(format!(
+            "newest snapshot is dated {} in the future (clock skew or forged time); RPO cannot be judged",
+            fmt_secs(-age.unwrap_or(0))
+        ));
+    } else if let Some(a) = age.filter(|_| !rpo_met) {
+        failures.push(format!(
+            "RPO missed: newest snapshot is {} old (RPO {})",
+            fmt_secs(a),
+            humantime::format_duration(asset.slo.rpo)
+        ));
     }
 
+    // The random pick is seeded from the chain head and the candidate set,
+    // not chosen by the runner: an auditor can re-derive it from the
+    // evidence, and re-running until a known-good snapshot comes up is
+    // impossible without leaving the failed runs in the chain.
+    let candidate_ids = select::order(&snapshots).into_iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+    let candidates_digest = attest::digest_bytes(candidate_ids.join("\n").as_bytes());
+    let seed = derive_seed(&asset.name, chain.previous.as_deref(), &candidates_digest);
     let picked = select::pick(&snapshots, &asset.drill.pick, seed);
+
     let scratch_base = policy.evidence.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
     std::fs::create_dir_all(&scratch_base).ok();
 
@@ -86,13 +109,7 @@ pub fn run_with_backend(policy: &Policy, asset: &Asset, sk: &SigningKey, backend
         drills.push(d);
     }
 
-    let mut ids: Vec<&str> = snapshots.iter().map(|s| s.id.as_str()).collect();
-    ids.sort();
-    let selection = Selection {
-        seed,
-        candidates: snapshots.len(),
-        candidates_digest: attest::digest_bytes(ids.join("\n").as_bytes()),
-    };
+    let selection = Selection { seed, candidates: snapshots.len(), candidate_ids, candidates_digest };
 
     let location = backend.location();
     let mut subject: Vec<Subject> = drills
@@ -109,10 +126,7 @@ pub fn run_with_backend(policy: &Policy, asset: &Asset, sk: &SigningKey, backend
         });
     }
 
-    let ledger = Ledger::new(&policy.evidence.dir);
-    let chain = ledger.next_link(&asset.name).context("reading ledger head")?;
     let verdict = if failures.is_empty() && !drills.is_empty() { Verdict::Pass } else { Verdict::Fail };
-
     let statement = Statement {
         type_: attest::STATEMENT_TYPE.into(),
         subject,
@@ -139,11 +153,24 @@ pub fn run_with_backend(policy: &Policy, asset: &Asset, sk: &SigningKey, backend
             chain,
         },
     };
-    let path = ledger.append(&statement, sk)?;
+    let path = ledger.append(&lock, &statement, sk)?;
     Ok(Outcome { statement, path })
 }
 
-fn drill_one(asset: &Asset, backend: &dyn Backend, p: &select::Picked, scratch_base: &std::path::Path) -> Drill {
+/// `seed = first 8 bytes (big-endian) of SHA-256("backdrill-seed-v1\n" +
+/// asset + "\n" + (previous digest or "genesis") + "\n" + candidatesDigest)`.
+pub fn derive_seed(asset: &str, previous: Option<&str>, candidates_digest: &str) -> u64 {
+    let h = Sha256::digest(
+        format!("backdrill-seed-v1\n{asset}\n{}\n{candidates_digest}", previous.unwrap_or("genesis")).as_bytes(),
+    );
+    u64::from_be_bytes(h[..8].try_into().expect("8 bytes"))
+}
+
+fn fmt_secs(s: i64) -> String {
+    humantime::format_duration(Duration::from_secs(s.max(0) as u64)).to_string()
+}
+
+fn drill_one(asset: &Asset, backend: &dyn Backend, p: &select::Picked, scratch_base: &Path) -> Drill {
     let scope = if asset.drill.include.is_empty() { Scope::Full } else { Scope::Partial };
     let mut drill = Drill {
         pick: p.pick,
@@ -170,8 +197,14 @@ fn drill_one(asset: &Asset, backend: &dyn Backend, p: &select::Picked, scratch_b
     let work = scratch.path().join("work");
     let _ = std::fs::create_dir_all(&work);
 
+    // A full restore slower than the RTO has failed anyway; stop it there
+    // rather than let a hung backend block the drill (and its evidence).
+    let timeout = match (asset.slo.rto, scope) {
+        (Some(rto), Scope::Full) => rto,
+        _ => DEFAULT_RESTORE_TIMEOUT,
+    };
     let start = Instant::now();
-    match backend.restore(&p.snapshot, &restore_root, &asset.drill.include) {
+    match backend.restore(&p.snapshot, &restore_root, &asset.drill.include, timeout) {
         Ok(stats) => {
             drill.restore.ok = stats.files > 0;
             drill.restore.files = stats.files;
@@ -193,7 +226,29 @@ fn drill_one(asset: &Asset, backend: &dyn Backend, p: &select::Picked, scratch_b
         drill.rto_met = Some(drill.total_ms as u128 <= rto.as_millis());
     }
     drill.passed = drill.restore.ok && drill.checks.iter().all(|c| c.passed) && drill.rto_met != Some(false);
+    cleanup(scratch);
     drill
+}
+
+/// Delete a drill's scratch dir. Restored directories can be read-only
+/// (restic restores modes such as 0555), which makes deletion fail for a
+/// non-root runner, so make every directory owner-writable first.
+fn cleanup(scratch: tempfile::TempDir) {
+    use std::os::unix::fs::PermissionsExt;
+    for e in walkdir::WalkDir::new(scratch.path()).follow_links(false).into_iter().flatten() {
+        if e.file_type().is_dir() {
+            if let Ok(m) = e.metadata() {
+                let mode = m.permissions().mode();
+                if mode & 0o700 != 0o700 {
+                    let _ = std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(mode | 0o700));
+                }
+            }
+        }
+    }
+    let path = scratch.path().to_path_buf();
+    if let Err(e) = scratch.close() {
+        eprintln!("backdrill: warning: could not delete restored data in {}: {e}", path.display());
+    }
 }
 
 pub fn hostname() -> String {
@@ -210,13 +265,14 @@ mod tests {
     use crate::backend::RestoreStats;
     use crate::policy::Policy;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
 
     /// In-memory backend: two snapshots; restore writes one file and records
     /// the mode of the scratch dir it was given.
     struct Fake {
         seen_mode: std::cell::Cell<u32>,
         fail_restore: bool,
+        /// Shift snapshot times by this many hours (negative = future).
+        age_hours: i64,
     }
 
     impl Backend for Fake {
@@ -234,14 +290,14 @@ mod tests {
             Ok((0..2)
                 .map(|i| Snapshot {
                     id: format!("{:064x}", i + 1),
-                    time: now - chrono::Duration::hours(i),
+                    time: now - chrono::Duration::hours(i + self.age_hours),
                     hostname: None,
                     paths: vec![],
                     tags: vec![],
                 })
                 .collect())
         }
-        fn restore(&self, _s: &Snapshot, target: &Path, _i: &[String]) -> Result<RestoreStats> {
+        fn restore(&self, _s: &Snapshot, target: &Path, _i: &[String], _t: Duration) -> Result<RestoreStats> {
             let parent = target.parent().unwrap();
             self.seen_mode.set(std::fs::metadata(parent)?.permissions().mode() & 0o777);
             if self.fail_restore {
@@ -284,7 +340,7 @@ path = "/f"
         let d = tempfile::tempdir().unwrap();
         let p = policy(d.path());
         let sk = SigningKey::generate(&mut rand::rngs::OsRng);
-        let fake = Fake { seen_mode: 0.into(), fail_restore: false };
+        let fake = Fake { seen_mode: 0.into(), fail_restore: false, age_hours: 0 };
         let out = run_with_backend(&p, &p.assets[0], &sk, &fake).unwrap();
         assert_eq!(fake.seen_mode.get(), 0o700);
         assert_eq!(out.statement.predicate.verdict, Verdict::Pass, "{:?}", out.statement.predicate.failures);
@@ -297,10 +353,45 @@ path = "/f"
         let d = tempfile::tempdir().unwrap();
         let p = policy(d.path());
         let sk = SigningKey::generate(&mut rand::rngs::OsRng);
-        let fake = Fake { seen_mode: 0.into(), fail_restore: true };
+        let fake = Fake { seen_mode: 0.into(), fail_restore: true, age_hours: 0 };
         let out = run_with_backend(&p, &p.assets[0], &sk, &fake).unwrap();
         let pr = &out.statement.predicate;
         assert_eq!(pr.verdict, Verdict::Fail);
         assert!(pr.failures.iter().any(|f| f.contains("disk on fire")), "{:?}", pr.failures);
+    }
+
+    #[test]
+    fn future_dated_snapshot_fails_rpo() {
+        let d = tempfile::tempdir().unwrap();
+        let p = policy(d.path());
+        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let fake = Fake { seen_mode: 0.into(), fail_restore: false, age_hours: -48 };
+        let pr = run_with_backend(&p, &p.assets[0], &sk, &fake).unwrap().statement.predicate;
+        assert_eq!(pr.verdict, Verdict::Fail);
+        assert!(!pr.rpo.met);
+        assert!(pr.failures.iter().any(|f| f.contains("in the future")), "{:?}", pr.failures);
+    }
+
+    #[test]
+    fn random_pick_is_rederivable_from_evidence() {
+        let d = tempfile::tempdir().unwrap();
+        let p = policy(d.path());
+        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let fake = Fake { seen_mode: 0.into(), fail_restore: false, age_hours: 0 };
+        for _ in 0..2 {
+            let pr = run_with_backend(&p, &p.assets[0], &sk, &fake).unwrap().statement.predicate;
+            let sel = &pr.selection;
+            assert_eq!(sel.seed, derive_seed("a", pr.chain.previous.as_deref(), &sel.candidates_digest));
+            assert_eq!(sel.candidates_digest, attest::digest_bytes(sel.candidate_ids.join("\n").as_bytes()));
+            let snaps: Vec<Snapshot> = sel
+                .candidate_ids
+                .iter()
+                .map(|id| pr.drills.iter().map(|d| &d.snapshot).find(|s| &s.id == id).cloned().unwrap())
+                .collect();
+            let again = select::pick(&snaps, &p.assets[0].drill.pick, sel.seed);
+            let got: Vec<_> = pr.drills.iter().map(|d| d.snapshot.id.clone()).collect();
+            let want: Vec<_> = again.iter().map(|x| x.snapshot.id.clone()).collect();
+            assert_eq!(got, want);
+        }
     }
 }

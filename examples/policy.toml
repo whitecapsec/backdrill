@@ -63,7 +63,7 @@ max_ratio = 0.2
 type = "postgres"
 dump = "/var/backups/orders/orders.dump"   # pg_dump -Fc or plain SQL
 # bin_dir = "/usr/lib/postgresql/16/bin"
-# run_as = "postgres"                      # needed when backdrill runs as root
+run_as = "backdrill-pg"                    # required: a dedicated unprivileged OS user
 timeout = "20m"
 queries = [
   { sql = "select count(*) from orders", expect = ">= 1000" },

@@ -5,15 +5,22 @@
 //! the cluster's OS user can reach, so `trust` auth is safe. It is always
 //! stopped (`-m immediate`) and deleted when the check finishes.
 //!
-//! Note: loading a dump runs its SQL as a superuser, and a superuser can run
-//! OS commands as the cluster user (`COPY ... TO PROGRAM`). That is not a
-//! sandbox: prefer a dedicated unprivileged `run_as` user over the
-//! `postgres` account of a host that also runs a production cluster.
+//! Loading a dump runs its SQL as a superuser, and a superuser can run OS
+//! commands as the cluster user (`COPY ... TO PROGRAM`). So a poisoned
+//! snapshot gets code execution as `run_as`, which is therefore mandatory and
+//! should be a dedicated unprivileged account: never backdrill's own user
+//! (it can read the signing key) and not the `postgres` account of a host
+//! that runs a production cluster. Every child gets a fixed minimal
+//! environment so backdrill's secrets (e.g. the restic password) are not
+//! visible to it. Limitation: processes such a dump starts in the background
+//! can outlive the drill as the `run_as` uid; we stop the server but do not
+//! kill everything that uid runs, since the uid may be shared.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::{BufRead, BufReader, Read, Seek};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -30,40 +37,26 @@ const PORT: &str = "5432";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// `sun_path` is 108 bytes on Linux, including the trailing NUL.
 const MAX_SOCKET_PATH: usize = 107;
+/// The only PATH children see (plus `bin_dir`, prepended).
+const SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 pub fn run(pg: &PostgresCheck, ctx: &Ctx) -> Result<String> {
-    let src = ctx.resolve(&pg.dump)?;
-    let meta = fs::metadata(&src).with_context(|| format!("dump {} missing from restore", pg.dump))?;
-    if !meta.is_file() {
+    let Some(user) = pg.run_as.clone() else {
         bail!(
-            "dump {} is not a regular file (directory-format dumps are not supported; use -Fc or plain SQL)",
-            pg.dump
-        );
+            "the postgres check requires `run_as`: the dump's SQL runs as a superuser and can execute \
+             commands as the cluster's OS user, so set run_as to a dedicated unprivileged account \
+             (e.g. `backdrill-pg`; not the host's `postgres` if it runs a production cluster)"
+        )
+    };
+    if !is_root()? {
+        bail!("run_as = {user:?} needs backdrill to run as root (it uses runuser)");
     }
-    let format = Format::detect(&src)?;
+    let src = ctx.resolve_file(&pg.dump).with_context(|| format!("dump {}", pg.dump))?;
     let timeout = pg.timeout.unwrap_or(DEFAULT_TIMEOUT);
 
-    match (&pg.run_as, is_root()?) {
-        (None, true) => bail!(
-            "backdrill runs as root and Postgres refuses to: set `run_as` on the postgres check \
-             to an unprivileged OS user (e.g. a dedicated `backdrill-pg` account)"
-        ),
-        (Some(u), false) => bail!("run_as = {u:?} needs backdrill to run as root (it uses runuser)"),
-        _ => {}
-    }
-
-    let mut c = Cluster::new(ctx.scratch, pg.bin_dir.clone(), pg.run_as.clone(), timeout)?;
-    // The run_as user cannot read the root-owned restore tree, so stage a copy
-    // inside the cluster dir (chowned below). A copy rather than a hard link:
-    // the dump's SQL can act as that user and must not be able to alter the
-    // restored file other checks look at.
-    let dump = if pg.run_as.is_some() {
-        let d = c.path("dump");
-        fs::copy(&src, &d).with_context(|| format!("staging {} for the cluster user", pg.dump))?;
-        d
-    } else {
-        src
-    };
+    let mut c = Cluster::new(ctx.scratch, pg.bin_dir.clone(), user, timeout)?;
+    let dump = c.path("dump");
+    let (format, size) = stage(&src, &dump).with_context(|| format!("staging {} for the cluster user", pg.dump))?;
     c.grant(ctx.scratch, &dump)?;
     c.init()?;
     c.start()?;
@@ -82,7 +75,7 @@ pub fn run(pg: &PostgresCheck, ctx: &Ctx) -> Result<String> {
         }
     }
     let n = pg.queries.len();
-    let head = format!("loaded {} dump ({}) into postgres {version}", format.name(), human_bytes(meta.len()));
+    let head = format!("loaded {} dump ({}) into postgres {version}", format.name(), human_bytes(size));
     if !failed.is_empty() {
         bail!("{head}; {}/{n} queries failed: {}", failed.len(), failed.join("; "));
     }
@@ -132,10 +125,25 @@ enum Format {
     Plain,
 }
 
+/// Copy the dump into the cluster dir, since the `run_as` user cannot read
+/// the root-owned restore tree. A copy rather than a hard link: the dump's
+/// SQL acts as that user and must not alter the restored file that other
+/// checks look at. Reads one handle for both format sniffing and copying.
+fn stage(src: &Path, dst: &Path) -> Result<(Format, u64)> {
+    let mut f = File::open(src)?;
+    if !f.metadata()?.is_file() {
+        bail!("not a regular file (directory-format dumps are not supported; use -Fc or plain SQL)");
+    }
+    let mut head = Vec::with_capacity(512);
+    (&mut f).take(512).read_to_end(&mut head)?;
+    let format = Format::detect(&head)?;
+    f.rewind()?;
+    let mut out = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dst)?;
+    Ok((format, std::io::copy(&mut f, &mut out)?))
+}
+
 impl Format {
-    fn detect(p: &Path) -> Result<Self> {
-        let mut head = Vec::with_capacity(512);
-        File::open(p)?.take(512).read_to_end(&mut head)?;
+    fn detect(head: &[u8]) -> Result<Self> {
         Ok(if head.starts_with(b"PGDMP") {
             Format::Custom
         } else if head.get(257..262) == Some(b"ustar") {
@@ -160,7 +168,7 @@ impl Format {
 struct Cluster {
     dir: TempDir,
     bin: Option<PathBuf>,
-    run_as: Option<String>,
+    run_as: String,
     timeout: Duration,
     started: bool,
     /// Directories whose mode `grant` changed, with their original mode.
@@ -168,7 +176,7 @@ struct Cluster {
 }
 
 impl Cluster {
-    fn new(scratch: &Path, bin: Option<PathBuf>, run_as: Option<String>, timeout: Duration) -> Result<Self> {
+    fn new(scratch: &Path, bin: Option<PathBuf>, run_as: String, timeout: Duration) -> Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix("pg-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -190,7 +198,7 @@ impl Cluster {
         self.path("sock")
     }
 
-    /// Let the `run_as` user reach and own the cluster dir; no-op otherwise.
+    /// Let the `run_as` user reach and own the cluster dir.
     ///
     /// drill.rs creates `<scratch_base>/backdrill-XXXX` (ctx.scratch's parent)
     /// 0700 as root, so the user cannot traverse to the cluster. We add
@@ -200,7 +208,7 @@ impl Cluster {
     /// user could open world-readable restored files by exact path. Modes
     /// are restored on drop. `probe` must be readable by the user afterwards.
     fn grant(&mut self, scratch: &Path, probe: &Path) -> Result<()> {
-        let Some(user) = self.run_as.clone() else { return Ok(()) };
+        let user = self.run_as.clone();
         let parent =
             scratch.parent().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("backdrill-")));
         for d in std::iter::once(scratch).chain(parent) {
@@ -212,6 +220,7 @@ impl Cluster {
             }
         }
         let mut chown = Command::new("chown");
+        clean_env(&mut chown, None);
         chown.args(["-R", &user, "--"]).arg(self.dir.path());
         exec::run_ok(&mut chown, Some(self.timeout)).context("chown cluster dir")?;
         let mut test = self.cmd("test");
@@ -226,28 +235,16 @@ impl Cluster {
         Ok(())
     }
 
-    /// Command for a Postgres binary, dropping privileges if configured.
+    /// Command for a Postgres binary, run as `run_as` in a clean environment.
     fn cmd(&self, prog: &str) -> Command {
         let prog = match &self.bin {
             Some(d) if prog != "test" => d.join(prog), // `test` is coreutils
             _ => PathBuf::from(prog),
         };
-        let mut c = match &self.run_as {
-            Some(u) => {
-                let mut c = Command::new(runuser());
-                c.args(["-u", u, "--"]).arg(prog);
-                c
-            }
-            None => Command::new(prog),
-        };
-        // Ambient PGHOST/PGOPTIONS/PGSERVICE/... must not redirect or alter
-        // our clients. The cwd must be readable by the user: initdb and
-        // postgres call getcwd().
-        for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().starts_with("PG") {
-                c.env_remove(k);
-            }
-        }
+        let mut c = Command::new(runuser());
+        c.args(["-u", &self.run_as, "--"]).arg(prog);
+        clean_env(&mut c, self.bin.as_deref());
+        // The cwd must be readable by the user: initdb and postgres call getcwd().
         c.current_dir(self.dir.path());
         c
     }
@@ -267,6 +264,7 @@ impl Cluster {
 
     fn psql(&self) -> Command {
         let mut c = self.cmd("psql");
+        c.env("PGCLIENTENCODING", "UTF8");
         c.args(["-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", "postgres"]);
         self.conn(&mut c);
         c
@@ -415,6 +413,20 @@ fn role_name(n: &str) -> bool {
     (bare || quoted) && n != "postgres" && !n.trim_start_matches('"').starts_with("pg_")
 }
 
+/// Replace the inherited environment with a fixed minimal one. runuser keeps
+/// its caller's environment, and the dump's SQL can read the server's via
+/// `COPY ... FROM PROGRAM 'env'`, so nothing of backdrill's (restic password,
+/// cloud credentials, PG* overrides) may pass through.
+fn clean_env(c: &mut Command, bin: Option<&Path>) {
+    let mut path = OsString::new();
+    if let Some(b) = bin {
+        path.push(b);
+        path.push(":");
+    }
+    path.push(SAFE_PATH);
+    c.env_clear().env("PATH", path).env("LANG", "C.UTF-8").env("LC_ALL", "C");
+}
+
 fn runuser() -> &'static str {
     ["/usr/sbin/runuser", "/sbin/runuser"].into_iter().find(|p| Path::new(p).exists()).unwrap_or("runuser")
 }
@@ -427,7 +439,9 @@ fn is_root() -> Result<bool> {
             return Ok(l.split_whitespace().nth(2) == Some("0"));
         }
     }
-    let out = exec::run_ok(Command::new("id").arg("-u"), Some(Duration::from_secs(10)))?;
+    let mut id = Command::new("id");
+    clean_env(&mut id, None);
+    let out = exec::run_ok(id.arg("-u"), Some(Duration::from_secs(10)))?;
     Ok(String::from_utf8_lossy(&out.stdout).trim() == "0")
 }
 
@@ -508,14 +522,12 @@ mod tests {
 
     #[test]
     fn format_and_sizes() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("f");
-        fs::write(&p, "PGDMP\x01\x0f").unwrap();
-        assert_eq!(Format::detect(&p).unwrap(), Format::Custom);
-        fs::write(&p, "-- PostgreSQL database dump\n").unwrap();
-        assert_eq!(Format::detect(&p).unwrap(), Format::Plain);
-        fs::write(&p, [0x1f, 0x8b, 8]).unwrap();
-        assert!(Format::detect(&p).is_err());
+        assert_eq!(Format::detect(b"PGDMP\x01\x0f").unwrap(), Format::Custom);
+        assert_eq!(Format::detect(b"-- PostgreSQL database dump\n").unwrap(), Format::Plain);
+        let mut tar = vec![0u8; 512];
+        tar[257..262].copy_from_slice(b"ustar");
+        assert_eq!(Format::detect(&tar).unwrap(), Format::Tar);
+        assert!(Format::detect(&[0x1f, 0x8b, 8]).is_err());
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(12_345_678), "12.3 MB");
     }
@@ -534,8 +546,13 @@ mod tests {
         d.join("initdb").exists().then_some(d)
     }
 
-    fn run_as() -> Option<String> {
-        is_root().unwrap().then(|| "postgres".to_string())
+    /// Integration tests need the binaries and root (for runuser).
+    fn skip() -> bool {
+        let skip = pg16().is_none() || !is_root().unwrap();
+        if skip {
+            eprintln!("skipping: needs root and {PG16}/initdb");
+        }
+        skip
     }
 
     /// Lay out a drill dir like drill.rs does and run the check on `dump`.
@@ -553,7 +570,7 @@ mod tests {
         let pg = PostgresCheck {
             dump: "/var/backup/db.dump".into(),
             bin_dir: pg16(),
-            run_as: run_as(),
+            run_as: Some("postgres".into()),
             timeout: Some(Duration::from_secs(120)),
             queries: queries.iter().map(|(s, e)| SqlAssertion { sql: s.to_string(), expect: e.to_string() }).collect(),
         };
@@ -567,7 +584,7 @@ mod tests {
     /// Build a `pg_dump -Fc` dump of `SQL` using a source cluster.
     fn custom_dump() -> Vec<u8> {
         let base = tempfile::Builder::new().prefix("backdrill-").tempdir().unwrap();
-        let mut c = Cluster::new(base.path(), pg16(), run_as(), Duration::from_secs(120)).unwrap();
+        let mut c = Cluster::new(base.path(), pg16(), "postgres".into(), Duration::from_secs(120)).unwrap();
         let src = c.path("src.sql");
         fs::write(&src, SQL).unwrap();
         c.grant(base.path(), &src).unwrap();
@@ -589,8 +606,7 @@ mod tests {
 
     #[test]
     fn postgres_plain_dump_passes_and_fails() {
-        if pg16().is_none() {
-            eprintln!("skipping: {PG16}/initdb not found");
+        if skip() {
             return;
         }
         let ok = drill(SQL.as_bytes(), GOOD).unwrap();
@@ -610,8 +626,7 @@ mod tests {
 
     #[test]
     fn postgres_custom_dump_passes() {
-        if pg16().is_none() {
-            eprintln!("skipping: {PG16}/initdb not found");
+        if skip() {
             return;
         }
         let ok = drill(&custom_dump(), GOOD).unwrap();
@@ -620,10 +635,26 @@ mod tests {
     }
 
     #[test]
-    fn postgres_root_without_run_as_fails_fast() {
-        if !is_root().unwrap() {
+    fn postgres_dump_cannot_see_backdrill_env() {
+        if skip() {
             return;
         }
+        std::env::set_var("BACKDRILL_TEST_SECRET", "hunter2");
+        std::env::set_var("RESTIC_PASSWORD", "hunter2");
+        let sql = b"CREATE TABLE e(l text);\nCOPY e FROM PROGRAM 'env';\n";
+        // PATH proves `env` ran and saw our fixed environment, not the parent's.
+        let path = format!("PATH={PG16}:{SAFE_PATH}");
+        let q = [
+            ("SELECT count(*) FROM e WHERE l LIKE 'BACKDRILL_TEST_SECRET%'", "= 0"),
+            ("SELECT count(*) FROM e WHERE l LIKE '%hunter2%'", "= 0"),
+            ("SELECT l FROM e WHERE l LIKE 'PATH=%'", path.as_str()),
+        ];
+        let ok = drill(sql, &q).unwrap();
+        assert!(ok.contains("3/3 queries ok"), "{ok}");
+    }
+
+    #[test]
+    fn postgres_requires_run_as() {
         let d = tempfile::tempdir().unwrap();
         fs::write(d.path().join("db.sql"), "SELECT 1;").unwrap();
         let snap =
@@ -631,10 +662,17 @@ mod tests {
         let ctx = Ctx { restore_root: d.path(), snapshot: &snap, asset: "db", scratch: d.path() };
         let pg = PostgresCheck { dump: "db.sql".into(), bin_dir: None, run_as: None, timeout: None, queries: vec![] };
         let e = run(&pg, &ctx).unwrap_err().to_string();
-        assert!(e.contains("run_as"), "{e}");
-        assert!(run(&PostgresCheck { dump: "nope.sql".into(), ..pg }, &ctx)
-            .unwrap_err()
-            .to_string()
-            .contains("missing"));
+        assert!(e.contains("requires `run_as`"), "{e}");
+        if is_root().unwrap() {
+            let pg = PostgresCheck { dump: "nope.sql".into(), run_as: Some("postgres".into()), ..pg };
+            let e = format!("{:#}", run(&pg, &ctx).unwrap_err());
+            assert!(e.contains("dump nope.sql"), "{e}");
+            // A dump symlinked out of the restore tree must not be followed.
+            std::os::unix::fs::symlink("/etc/shadow", d.path().join("link.sql")).unwrap();
+            let pg = PostgresCheck { dump: "link.sql".into(), ..pg };
+            let e = format!("{:#}", run(&pg, &ctx).unwrap_err());
+            assert!(!e.contains("root:"), "{e}");
+            assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2, "nothing staged");
+        }
     }
 }

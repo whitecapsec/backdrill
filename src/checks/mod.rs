@@ -36,8 +36,39 @@ pub struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// Map a snapshot path to its restored location, refusing to cross any
+    /// symlink inside the restored tree. Restored data is untrusted: a
+    /// snapshot holding `var/backups -> /root` must not make a check read
+    /// (or hash, or load into Postgres) a file on the drill host, and an
+    /// absolute symlink must not let a check pass against the live copy.
     pub fn resolve(&self, snapshot_path: &str) -> Result<PathBuf> {
-        Ok(self.restore_root.join(snapshot_rel(snapshot_path)?))
+        let rel = snapshot_rel(snapshot_path)?;
+        let mut p = self.restore_root.to_path_buf();
+        for c in rel.components() {
+            p.push(c);
+            match std::fs::symlink_metadata(&p) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    bail!(
+                        "{snapshot_path}: {} is a symlink in the restored data; refusing to follow it",
+                        c.as_os_str().to_string_lossy()
+                    )
+                }
+                Ok(_) => {}
+                Err(_) => break, // missing: the caller reports it in context
+            }
+        }
+        Ok(self.restore_root.join(rel))
+    }
+
+    /// Like [`Ctx::resolve`], and the target must be a regular file (not a
+    /// FIFO or device that would hang or mislead a reader).
+    pub fn resolve_file(&self, snapshot_path: &str) -> Result<PathBuf> {
+        let p = self.resolve(snapshot_path)?;
+        let m = std::fs::symlink_metadata(&p).with_context(|| format!("{snapshot_path} missing from restore"))?;
+        if !m.file_type().is_file() {
+            bail!("{snapshot_path} is not a regular file in the restore");
+        }
+        Ok(p)
     }
 }
 
@@ -59,7 +90,7 @@ fn eval(check: &Check, ctx: &Ctx) -> Result<String> {
             Ok(format!("{path} present ({} bytes)", m.len()))
         }
         Check::Sha256 { path, digest } => {
-            let got = sha256_file(&ctx.resolve(path)?).with_context(|| format!("hashing {path}"))?;
+            let got = sha256_file(&ctx.resolve_file(path)?).with_context(|| format!("hashing {path}"))?;
             if !got.eq_ignore_ascii_case(digest) {
                 bail!("{path} sha256 {got} != expected {digest}");
             }
@@ -94,8 +125,18 @@ fn eval(check: &Check, ctx: &Ctx) -> Result<String> {
             Ok(detail)
         }
         Check::Command { run, timeout } => {
+            // Only a minimal environment: the policy's secrets (e.g. the restic
+            // password variable) must not reach a command that reads
+            // attacker-influenced restored data.
             let mut c = Command::new("sh");
-            c.arg("-c")
+            c.env_clear();
+            for v in ["PATH", "HOME", "LANG", "LC_ALL", "TZ"] {
+                if let Some(x) = std::env::var_os(v) {
+                    c.env(v, x);
+                }
+            }
+            c.env("TMPDIR", ctx.scratch)
+                .arg("-c")
                 .arg(run)
                 .current_dir(ctx.restore_root)
                 .env("BACKDRILL_RESTORE_DIR", ctx.restore_root)
@@ -117,8 +158,10 @@ fn eval(check: &Check, ctx: &Ctx) -> Result<String> {
 /// `backdrill canary` right before the backup job. The gap between that
 /// timestamp and the snapshot time is how stale the backed-up data was.
 fn canary(ctx: &Ctx, path: &str, max_lag: Duration) -> Result<String> {
-    let p = ctx.resolve(path)?;
-    let raw = std::fs::read_to_string(&p).with_context(|| format!("canary {path} missing from restore"))?;
+    let p = ctx.resolve_file(path)?;
+    let mut raw = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(std::fs::File::open(&p)?, 4096), &mut raw)
+        .with_context(|| format!("reading canary {path}"))?;
     let line = raw.lines().next().unwrap_or("").trim();
     let written: DateTime<Utc> = DateTime::parse_from_rfc3339(line)
         .with_context(|| format!("canary {path} does not start with an RFC 3339 timestamp"))?
@@ -206,5 +249,37 @@ mod tests {
         let bad = Check::Command { run: "echo nope >&2; exit 1".into(), timeout: None };
         let r = run(&bad, &c);
         assert!(!r.passed && r.detail.contains("nope"));
+    }
+}
+
+#[cfg(test)]
+mod symlink_tests {
+    use super::*;
+
+    #[test]
+    fn symlinks_in_restore_are_not_followed() {
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(host.path().join("secret"), "TOPSECRET").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("var")).unwrap();
+        std::os::unix::fs::symlink(host.path(), d.path().join("var/live")).unwrap();
+        std::os::unix::fs::symlink(host.path().join("secret"), d.path().join("var/f")).unwrap();
+        let s = Snapshot { id: "0".repeat(64), time: Utc::now(), hostname: None, paths: vec![], tags: vec![] };
+        let c = Ctx { restore_root: d.path(), snapshot: &s, asset: "t", scratch: d.path() };
+        for p in ["/var/live/secret", "/var/f"] {
+            let r = run(&Check::Sha256 { path: p.into(), digest: "0".repeat(64) }, &c);
+            assert!(!r.passed && r.detail.contains("symlink"), "{p}: {}", r.detail);
+            assert!(!run(&Check::Exists { path: p.into() }, &c).passed, "{p}");
+        }
+    }
+
+    #[test]
+    fn command_check_gets_no_secrets() {
+        std::env::set_var("BACKDRILL_TEST_SECRET_CMD", "hunter2");
+        let d = tempfile::tempdir().unwrap();
+        let s = Snapshot { id: "0".repeat(64), time: Utc::now(), hostname: None, paths: vec![], tags: vec![] };
+        let c = Ctx { restore_root: d.path(), snapshot: &s, asset: "t", scratch: d.path() };
+        let chk = Check::Command { run: "test -z \"$BACKDRILL_TEST_SECRET_CMD\"".into(), timeout: None };
+        assert!(run(&chk, &c).passed);
     }
 }

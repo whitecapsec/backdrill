@@ -29,8 +29,8 @@ one producer.
 | `runner` | `{tool, version, host}` |
 | `backend` | `{kind, version, location}`; credentials stripped from `location` |
 | `slo` | `{rpoSeconds, rtoSeconds?, testIntervalSeconds}` declared by policy |
-| `selection` | `{seed, candidates, candidatesDigest}`: the random pick is reproducible from `seed` over the sorted candidate IDs, so a verifier can confirm nobody cherry-picked a known-good snapshot |
-| `rpo` | `{latestSnapshotTime, ageSeconds, met}`: age of the newest snapshot at drill time |
+| `selection` | `{seed, candidates, candidateIds, candidatesDigest}`. `candidateIds` lists every candidate snapshot oldest-first (ties by ID); `candidatesDigest` = SHA-256 of those IDs joined by `\n`. The seed is not chosen by the runner: `seed` = first 8 bytes, big-endian, of SHA-256(`"backdrill-seed-v1\n" + asset + "\n" + (chain.previous or "genesis") + "\n" + candidatesDigest`). The `random` pick is ChaCha20 seeded with it over `candidateIds`, so a verifier can recompute every pick from the statement alone, and re-running until a good snapshot comes up leaves the discarded runs in the chain |
+| `rpo` | `{latestSnapshotTime, ageSeconds, met}`: age of the newest snapshot at drill time. A snapshot dated more than 5 minutes in the future makes `met` false |
 | `drills[]` | One per restored snapshot, see below |
 | `verdict` | `pass` only if RPO was met, at least one snapshot was drilled, and every drill passed |
 | `failures[]` | Human-readable reasons for a `fail` |
@@ -51,7 +51,10 @@ one producer.
 
 ## Chain semantics and limits
 
-Each asset has an append-only ledger. A verifier walks it oldest-first and
+Each asset has an append-only ledger. Runs of one asset are serialized by a
+lock file in its ledger directory, and entries are written to a temp file and
+hard-linked into place, so overlapping runs and crashes cannot fork or
+truncate the chain. A verifier walks it oldest-first and
 requires `sequence` to increase by one and `previous` to equal the digest of
 the prior file. Removing, editing or reordering a past run breaks the chain.
 

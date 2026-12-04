@@ -157,8 +157,21 @@ fn real_main() -> Result<ExitCode> {
                 }
             }
             if let Some(dir) = ledger {
+                // A mistyped path must not read as "verified".
+                if !dir.is_dir() {
+                    bail!("ledger directory {} does not exist", dir.display());
+                }
                 let l = Ledger::new(&dir);
-                for a in l.assets()? {
+                let assets = l.assets()?;
+                if assets.is_empty() {
+                    println!("FAIL {}: no asset ledgers found", dir.display());
+                    bad = true;
+                }
+                for name in l.unexpected_entries()? {
+                    println!("FAIL {}: unexpected entry {name:?} (not a plain asset directory)", dir.display());
+                    bad = true;
+                }
+                for a in assets {
                     match l.verify(&a, &keys) {
                         Ok(entries) => println!(
                             "ok   {a}: {} run(s), head {}",
@@ -189,7 +202,10 @@ fn real_main() -> Result<ExitCode> {
                 Some(p) => std::fs::write(&p, md).with_context(|| format!("writing {}", p.display()))?,
                 None => print!("{md}"),
             }
-            Ok(ExitCode::SUCCESS)
+            // Same contract as `status`: exit 1 when any asset is not compliant
+            // or its evidence does not verify, so CI can gate on the report.
+            let ok = status::evaluate(&policy, &keys, now).iter().all(|s| s.compliant);
+            Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
         Cmd::Canary { path } => {
             let tmp = path.with_extension("backdrill-tmp");
@@ -211,7 +227,17 @@ fn cmd_run(config: &Path, only: &[String], json: bool) -> Result<ExitCode> {
     let vk = sk.verifying_key();
     let mut all_pass = true;
     for asset in policy.assets.iter().filter(|a| only.is_empty() || only.contains(&a.name)) {
-        let out = drill::run_asset(&policy, asset, &sk)?;
+        // One asset's infrastructure error (lock held, ledger unwritable) must
+        // not stop the others, and it is a drill failure (exit 1), not a
+        // usage error.
+        let out = match drill::run_asset(&policy, asset, &sk) {
+            Ok(o) => o,
+            Err(e) => {
+                all_pass = false;
+                println!("FAIL {} (no evidence written): {e:#}", asset.name);
+                continue;
+            }
+        };
         let p = &out.statement.predicate;
         all_pass &= p.verdict == Verdict::Pass;
 
@@ -222,7 +248,9 @@ fn cmd_run(config: &Path, only: &[String], json: bool) -> Result<ExitCode> {
                 last_success: verified.as_ref().ok().and_then(|e| metrics::last_success(e)),
                 ledger_valid: verified.is_ok(),
             });
-            metrics::write(dir, &asset.name, &body)?;
+            if let Err(e) = metrics::write(dir, &asset.name, &body) {
+                eprintln!("backdrill: warning: writing metrics for {}: {e:#}", asset.name);
+            }
         }
 
         if json {

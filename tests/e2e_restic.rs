@@ -20,6 +20,14 @@ fn restic(repo: &Path, args: &[&str]) {
     assert!(out.status.success(), "restic {args:?}: {}", String::from_utf8_lossy(&out.stderr));
 }
 
+fn ledger_entries(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().ends_with(".dsse.json"))
+        .collect()
+}
+
 fn bd() -> Cli {
     let mut c = Cli::cargo_bin("backdrill").unwrap();
     c.env("E2E_RESTIC_PASSWORD", PW);
@@ -133,10 +141,10 @@ fn full_lifecycle() {
         .assert()
         .success()
         .stdout(contains("2 run(s)"));
-    bd().args(["report", "-c"]).arg(&cfg).assert().success().stdout(contains("files"));
+    // The latest drill failed, so the report renders but exits 1 (like `status`).
+    bd().args(["report", "-c"]).arg(&cfg).assert().code(1).stdout(contains("files"));
 
-    let mut runs: Vec<_> =
-        std::fs::read_dir(tmp.path().join("evidence/files")).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut runs = ledger_entries(&tmp.path().join("evidence/files"));
     runs.sort();
     bd().args(["verify", "--pubkey"]).arg(&pubkey).arg(&runs[1]).assert().success().stdout(contains("verdict=Fail"));
     std::fs::remove_file(&runs[0]).unwrap();
@@ -147,6 +155,11 @@ fn full_lifecycle() {
         .assert()
         .code(1)
         .stdout(contains("chain broken"));
+
+    // A mistyped ledger path must not read as verified.
+    bd().args(["verify", "--pubkey"]).arg(&pubkey).arg("--ledger").arg(tmp.path().join("nope")).assert().code(2);
+    std::fs::create_dir_all(tmp.path().join("empty")).unwrap();
+    bd().args(["verify", "--pubkey"]).arg(&pubkey).arg("--ledger").arg(tmp.path().join("empty")).assert().code(1);
 
     // Scratch restores are cleaned up.
     assert_eq!(std::fs::read_dir(tmp.path().join("scratch")).unwrap().count(), 0);
@@ -193,7 +206,7 @@ fn wrong_password_is_a_recorded_failure() {
         .assert()
         .code(1)
         .stdout(contains("listing snapshots failed"));
-    assert_eq!(std::fs::read_dir(tmp.path().join("evidence/files")).unwrap().count(), 1);
+    assert_eq!(ledger_entries(&tmp.path().join("evidence/files")).len(), 1);
 }
 
 #[test]

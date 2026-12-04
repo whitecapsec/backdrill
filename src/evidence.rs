@@ -78,6 +78,11 @@ pub struct Selection {
     /// the choice, so nobody can quietly cherry-pick a known-good snapshot.
     pub seed: u64,
     pub candidates: usize,
+    /// Candidate snapshot IDs in selection order (time, then ID), so the
+    /// random pick can be re-derived from the evidence alone, even after
+    /// the repository is pruned.
+    #[serde(default)]
+    pub candidate_ids: Vec<String>,
     /// SHA-256 over the sorted candidate snapshot IDs, newline-separated.
     pub candidates_digest: String,
 }
@@ -150,6 +155,12 @@ pub struct Ledger {
     root: PathBuf,
 }
 
+/// Proof that the caller holds an asset's ledger lock; released on drop.
+pub struct AssetLock {
+    asset: String,
+    _file: std::fs::File,
+}
+
 impl Ledger {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -181,6 +192,22 @@ impl Ledger {
         Ok(v)
     }
 
+    /// Top-level names that are not plain, safely named asset directories
+    /// (symlinks, files, odd names). `verify` reports them instead of
+    /// silently skipping them.
+    pub fn unexpected_entries(&self) -> Result<Vec<String>> {
+        let mut v = Vec::new();
+        for e in std::fs::read_dir(&self.root)? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !(e.file_type()?.is_dir() && is_safe_name(&name)) {
+                v.push(name);
+            }
+        }
+        v.sort();
+        Ok(v)
+    }
+
     fn files(&self, asset: &str) -> Result<Vec<PathBuf>> {
         let dir = self.asset_dir(asset)?;
         if !dir.exists() {
@@ -194,10 +221,31 @@ impl Ledger {
         Ok(v)
     }
 
-    /// The chain link the next run must carry, read without trusting the
-    /// signature (the runner holds the key anyway).
-    pub fn next_link(&self, asset: &str) -> Result<Chain> {
-        let files = self.files(asset)?;
+    /// Take the per-asset lock. Held for a whole drill so two overlapping
+    /// runs (a slow drill plus the next cron tick) cannot both claim the
+    /// same chain position and fork the ledger. Fails fast if held.
+    pub fn lock(&self, asset: &str) -> Result<AssetLock> {
+        let dir = self.asset_dir(asset)?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(".lock"))
+            .with_context(|| format!("opening lock in {}", dir.display()))?;
+        match f.try_lock() {
+            Ok(()) => Ok(AssetLock { asset: asset.to_string(), _file: f }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("another backdrill run holds the lock for asset {asset:?}")
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(e).context("locking ledger"),
+        }
+    }
+
+    /// The chain link the next run must carry. Read without trusting the
+    /// signature (the runner holds the key anyway); `verify` checks it later.
+    pub fn next_link(&self, lock: &AssetLock) -> Result<Chain> {
+        let files = self.files(&lock.asset)?;
         let Some(last) = files.last() else {
             return Ok(Chain { sequence: 1, previous: None });
         };
@@ -208,22 +256,29 @@ impl Ledger {
         Ok(Chain { sequence: st.predicate.chain.sequence + 1, previous: Some(attest::digest_bytes(&bytes)) })
     }
 
-    /// Sign and append. Uses create-new so two concurrent runs cannot both
-    /// claim the same sequence number.
-    pub fn append(&self, st: &DrillStatement, sk: &SigningKey) -> Result<PathBuf> {
-        let dir = self.asset_dir(&st.predicate.asset)?;
-        std::fs::create_dir_all(&dir)?;
-        let env = attest::sign(&serde_json::to_vec(st)?, sk);
-        let path = dir.join(format!("{:08}-{}.dsse.json", st.predicate.chain.sequence, st.predicate.run_id));
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .with_context(|| format!("ledger entry {} already exists (concurrent run?)", path.display()))?;
+    /// Sign and append atomically: write a hidden temp file, fsync, then
+    /// hard-link it into place (fails rather than overwrites), so a crash or
+    /// full disk never leaves a truncated head that wedges later runs.
+    pub fn append(&self, lock: &AssetLock, st: &DrillStatement, sk: &SigningKey) -> Result<PathBuf> {
         use std::io::Write;
+        if st.predicate.asset != lock.asset {
+            bail!("lock is for {:?}, statement for {:?}", lock.asset, st.predicate.asset);
+        }
+        let dir = self.asset_dir(&lock.asset)?;
+        let env = attest::sign(&serde_json::to_vec(st)?, sk);
+        let name = format!("{:08}-{}.dsse.json", st.predicate.chain.sequence, st.predicate.run_id);
+        let (path, tmp) = (dir.join(&name), dir.join(format!(".tmp-{name}")));
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(&serde_json::to_vec_pretty(&env)?)?;
         f.write_all(b"\n")?;
         f.sync_all()?;
+        drop(f);
+        let linked = std::fs::hard_link(&tmp, &path);
+        let _ = std::fs::remove_file(&tmp);
+        linked.with_context(|| format!("writing ledger entry {}", path.display()))?;
+        if let Ok(d) = std::fs::File::open(&dir) {
+            let _ = d.sync_all();
+        }
         Ok(path)
     }
 
@@ -301,7 +356,7 @@ pub(crate) mod tests {
                 runner: Runner { tool: "backdrill".into(), version: "0".into(), host: "h".into() },
                 backend: BackendInfo { kind: "restic".into(), version: "x".into(), location: "/r".into() },
                 slo: SloInfo { rpo_seconds: 86400, rto_seconds: Some(600), test_interval_seconds: 604800 },
-                selection: Selection { seed: 1, candidates: 1, candidates_digest: "x".into() },
+                selection: Selection { seed: 1, candidates: 1, candidate_ids: vec![], candidates_digest: "x".into() },
                 rpo: RpoResult { latest_snapshot_time: Some(at), age_seconds: Some(1), met: true },
                 drills: vec![],
                 verdict,
@@ -318,8 +373,9 @@ pub(crate) mod tests {
         let sk = SigningKey::generate(&mut rand::rngs::OsRng);
         let mut paths = vec![];
         for _ in 0..3 {
-            let link = l.next_link("db").unwrap();
-            paths.push(l.append(&statement("db", link, Verdict::Pass, Utc::now()), &sk).unwrap());
+            let lock = l.lock("db").unwrap();
+            let link = l.next_link(&lock).unwrap();
+            paths.push(l.append(&lock, &statement("db", link, Verdict::Pass, Utc::now()), &sk).unwrap());
         }
         assert_eq!(l.verify("db", &[sk.verifying_key()]).unwrap().len(), 3);
         std::fs::remove_file(&paths[1]).unwrap();
@@ -328,12 +384,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn overlapping_runs_are_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Ledger::new(d.path());
+        let held = l.lock("db").unwrap();
+        assert!(format!("{:#}", l.lock("db").err().unwrap()).contains("holds the lock"));
+        drop(held);
+        assert!(l.lock("db").is_ok());
+    }
+
+    #[test]
     fn rejects_foreign_key() {
         let d = tempfile::tempdir().unwrap();
         let l = Ledger::new(d.path());
         let sk = SigningKey::generate(&mut rand::rngs::OsRng);
         let other = SigningKey::generate(&mut rand::rngs::OsRng);
-        l.append(&statement("db", l.next_link("db").unwrap(), Verdict::Pass, Utc::now()), &sk).unwrap();
+        let lock = l.lock("db").unwrap();
+        l.append(&lock, &statement("db", l.next_link(&lock).unwrap(), Verdict::Pass, Utc::now()), &sk).unwrap();
         assert!(l.verify("db", &[other.verifying_key()]).is_err());
     }
 }

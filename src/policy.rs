@@ -215,7 +215,10 @@ pub struct PostgresCheck {
     /// Directory with initdb/pg_ctl/psql/pg_restore. Defaults to PATH.
     #[serde(default)]
     pub bin_dir: Option<PathBuf>,
-    /// Drop privileges to this OS user (Postgres refuses to run as root).
+    /// Required: OS user the throwaway cluster runs as (backdrill must run as
+    /// root to switch to it). The dump's SQL runs as a database superuser and
+    /// can execute OS commands as this user, so use a dedicated unprivileged
+    /// account, never one that owns secrets or a production cluster.
     #[serde(default)]
     pub run_as: Option<String>,
     #[serde(with = "hduration::option", default)]

@@ -193,7 +193,7 @@ fn ts(t: DateTime<Utc>) -> String {
 
 fn fmt_secs(s: u64) -> String {
     let (d, h, m, sec) = (s / DAY, s % DAY / 3600, s % 3600 / 60, s % 60);
-    if d > 0 && d < 3 && s % 3600 == 0 {
+    if d > 0 && d < 3 && s.is_multiple_of(3600) {
         return format!("{}h", s / 3600);
     }
     let (a, b) = if d > 0 {

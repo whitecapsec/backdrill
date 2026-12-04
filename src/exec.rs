@@ -1,40 +1,55 @@
 //! Small helpers for running external tools with timeouts and readable errors.
 
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use wait_timeout::ChildExt;
 
+/// After the direct child exits, how long its output pipes may stay open.
+/// Longer means a background grandchild is holding them: it gets killed.
+const PIPE_GRACE: Duration = Duration::from_secs(5);
+
 /// Run a command to completion, capturing stdout/stderr, killing it on timeout.
+///
+/// The child runs in its own process group. On timeout the whole group is
+/// killed, and so is any background process that keeps the output pipes open
+/// after the child exits (`sh -c "sleep 999 & exit 0"`), so neither a check
+/// nor a restored dump can hang a drill. Daemons that detach their output
+/// (e.g. `pg_ctl start -l log`) are left alone.
 pub fn run(cmd: &mut Command, timeout: Option<Duration>) -> Result<Output> {
     let desc = describe(cmd);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .with_context(|| format!("spawning {desc}"))?;
+    let pgid = child.id();
 
     // Drain pipes on threads so a chatty child cannot deadlock on a full pipe.
-    let mut out = child.stdout.take().expect("piped");
-    let mut err = child.stderr.take().expect("piped");
-    let t_out = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        b
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = err.read_to_end(&mut b);
-        b
-    });
+    let (tx, rx) = mpsc::channel::<(u8, Vec<u8>)>();
+    let pipes: [(u8, Box<dyn Read + Send>); 2] =
+        [(0, Box::new(child.stdout.take().expect("piped"))), (1, Box::new(child.stderr.take().expect("piped")))];
+    for (which, mut pipe) in pipes {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = pipe.read_to_end(&mut b);
+            let _ = tx.send((which, b));
+        });
+    }
+    drop(tx);
 
     let status = match timeout {
         Some(t) => match child.wait_timeout(t)? {
             Some(s) => s,
             None => {
+                kill_group(pgid);
                 let _ = child.kill();
                 let _ = child.wait();
                 bail!("{desc} timed out after {}", humantime::format_duration(t));
@@ -42,7 +57,40 @@ pub fn run(cmd: &mut Command, timeout: Option<Duration>) -> Result<Output> {
         },
         None => child.wait()?,
     };
-    Ok(Output { status, stdout: t_out.join().unwrap_or_default(), stderr: t_err.join().unwrap_or_default() })
+
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut deadline = Instant::now() + PIPE_GRACE;
+    let mut killed = false;
+    for _ in 0..2 {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((0, b)) => stdout = b,
+            Ok((_, b)) => stderr = b,
+            Err(RecvTimeoutError::Timeout) if !killed => {
+                // A leftover background process holds the pipes: kill it.
+                kill_group(pgid);
+                killed = true;
+                deadline = Instant::now() + PIPE_GRACE;
+                if let Ok((w, b)) = rx.recv_timeout(PIPE_GRACE) {
+                    if w == 0 {
+                        stdout = b
+                    } else {
+                        stderr = b
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(Output { status, stdout, stderr })
+}
+
+fn kill_group(pgid: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Like [`run`] but fails on a non-zero exit, including stderr in the error.
@@ -76,6 +124,18 @@ mod tests {
     fn timeout_kills() {
         let e = run(Command::new("sleep").arg("5"), Some(Duration::from_millis(100))).unwrap_err();
         assert!(e.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn background_grandchild_cannot_hang() {
+        let t = Instant::now();
+        let out =
+            run(Command::new("sh").args(["-c", "sleep 30 & echo hi; exit 0"]), Some(Duration::from_secs(60))).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(15), "took {:?}", t.elapsed());
+        assert!(out.status.success());
+        let t = Instant::now();
+        assert!(run(Command::new("sh").args(["-c", "sleep 30 & sleep 30"]), Some(Duration::from_millis(200))).is_err());
+        assert!(t.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

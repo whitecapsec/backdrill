@@ -3,6 +3,7 @@
 //! are backend-independent.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -39,7 +40,8 @@ pub trait Backend {
     /// Engine version string, recorded in evidence.
     fn version(&self) -> Result<String>;
     fn snapshots(&self) -> Result<Vec<Snapshot>>;
-    fn restore(&self, snap: &Snapshot, target: &Path, include: &[String]) -> Result<RestoreStats>;
+    /// Restore one snapshot into `target`, giving up after `timeout`.
+    fn restore(&self, snap: &Snapshot, target: &Path, include: &[String], timeout: Duration) -> Result<RestoreStats>;
 }
 
 pub fn from_source(src: &Source) -> Box<dyn Backend> {

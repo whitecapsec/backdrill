@@ -114,13 +114,13 @@ impl Backend for Restic {
         parse_snapshots(&out.stdout)
     }
 
-    fn restore(&self, snap: &Snapshot, target: &Path, include: &[String]) -> Result<RestoreStats> {
+    fn restore(&self, snap: &Snapshot, target: &Path, include: &[String], timeout: Duration) -> Result<RestoreStats> {
         let mut c = self.command()?;
         c.arg("restore").arg(&snap.id).arg("--target").arg(target);
         for i in include {
             c.args(["--include", i]);
         }
-        exec::run_ok(&mut c, None)?;
+        exec::run_ok(&mut c, Some(timeout))?;
         let mut stats = RestoreStats::default();
         for e in walkdir::WalkDir::new(target).follow_links(false) {
             let e = e?;

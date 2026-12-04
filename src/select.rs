@@ -14,12 +14,18 @@ pub struct Picked {
     pub snapshot: Snapshot,
 }
 
+/// Candidates in selection order: oldest first, ties broken by ID.
+pub fn order(snapshots: &[Snapshot]) -> Vec<&Snapshot> {
+    let mut sorted: Vec<&Snapshot> = snapshots.iter().collect();
+    sorted.sort_by(|a, b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
+    sorted
+}
+
 /// Pick snapshots per policy. `Random` never returns a snapshot that another
 /// pick in the same run already chose, so `[latest, random]` always tests two
 /// different restore points when two exist.
 pub fn pick(snapshots: &[Snapshot], picks: &[Pick], seed: u64) -> Vec<Picked> {
-    let mut sorted: Vec<&Snapshot> = snapshots.iter().collect();
-    sorted.sort_by(|a, b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
+    let sorted = order(snapshots);
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let mut chosen: Vec<Picked> = Vec::new();
     let taken = |chosen: &Vec<Picked>, id: &str| chosen.iter().any(|p| p.snapshot.id == id);

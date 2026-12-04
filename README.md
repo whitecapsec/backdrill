@@ -78,8 +78,10 @@ Auditors verify independently with only the public key:
 backdrill verify --pubkey runner.pub --ledger /var/lib/backdrill/evidence
 ```
 
-Exit codes: `0` all good, `1` a drill failed / not compliant / evidence does
-not verify, `2` usage or configuration error.
+Exit codes: `0` all good; `1` a drill failed, an asset is not compliant, or
+evidence does not verify (`run`, `status`, `report`, `verify`); `2` usage or
+configuration error. Runs of the same asset never overlap: a second run
+fails fast while the first holds the asset's ledger lock.
 
 ## Metrics
 
@@ -101,7 +103,16 @@ not verify, `2` usage or configuration error.
   drill. `command` checks run your shell command with that data as the
   working directory: only put trusted commands in the policy.
 - **Postgres** runs with `listen_addresses=''` (Unix socket in the private
-  scratch dir only). Postgres refuses to run as root; set `run_as`.
+  scratch dir only), with an empty environment, as the required `run_as`
+  OS user. Loading a dump runs its SQL as a database superuser, which can
+  run OS commands as that user (`COPY ... TO PROGRAM`), so use a dedicated
+  unprivileged account, not the `postgres` account of a production host.
+- **Restored data is untrusted.** Checks refuse to follow symlinks inside the
+  restored tree and only read regular files, so a snapshot cannot point a
+  check at a host file (or at the live copy of a file it should have
+  backed up). `command` checks get a minimal environment (no secrets).
+- **Timeouts kill process groups**, including background processes a check
+  leaves behind; a full restore is stopped at the RTO.
 - **Evidence** limits: a signature proves who said it, not that it is true;
   dropping the newest runs is only detectable if you anchor the chain head
   elsewhere. See the [format spec](docs/predicate-restore-drill-v1.md#chain-semantics-and-limits).
