@@ -1,0 +1,159 @@
+//! restic backend: shells out to the `restic` binary with `--json`.
+//!
+//! Security model: the repository password is passed only through the
+//! child's environment (never argv, never logged), and `--no-lock` is used
+//! by default so the drill runner can hold read-only storage credentials.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+
+use super::{redact_location, Backend, RestoreStats, Snapshot};
+use crate::exec;
+use crate::policy::ResticSource;
+
+pub struct Restic {
+    cfg: ResticSource,
+}
+
+#[derive(Deserialize)]
+struct RawSnapshot {
+    id: String,
+    time: String,
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+impl Restic {
+    pub fn new(cfg: ResticSource) -> Self {
+        Self { cfg }
+    }
+
+    fn binary(&self) -> PathBuf {
+        self.cfg.binary.clone().unwrap_or_else(|| PathBuf::from("restic"))
+    }
+
+    fn command(&self) -> Result<Command> {
+        let mut c = Command::new(self.binary());
+        c.env("RESTIC_REPOSITORY", &self.cfg.repository).env_remove("RESTIC_REPOSITORY_FILE");
+        // When the policy names a password source, it must be the only one:
+        // ambient restic variables would otherwise take precedence silently.
+        // With no source configured, restic's own environment is used as-is.
+        let configured =
+            self.cfg.password_env.is_some() || self.cfg.password_file.is_some() || self.cfg.password_command.is_some();
+        if configured {
+            for v in ["RESTIC_PASSWORD", "RESTIC_PASSWORD_FILE", "RESTIC_PASSWORD_COMMAND"] {
+                c.env_remove(v);
+            }
+        }
+        if let Some(var) = &self.cfg.password_env {
+            let pw = std::env::var(var).with_context(|| format!("password_env {var} is not set"))?;
+            c.env("RESTIC_PASSWORD", pw);
+        } else if let Some(file) = &self.cfg.password_file {
+            c.env("RESTIC_PASSWORD_FILE", file);
+        } else if let Some(cmd) = &self.cfg.password_command {
+            c.env("RESTIC_PASSWORD_COMMAND", cmd);
+        }
+        if self.cfg.no_lock {
+            c.arg("--no-lock");
+        }
+        c.arg("--no-cache").arg("--quiet");
+        Ok(c)
+    }
+}
+
+pub fn parse_snapshots(json: &[u8]) -> Result<Vec<Snapshot>> {
+    let raw: Vec<RawSnapshot> = serde_json::from_slice(json).context("parsing `restic snapshots --json`")?;
+    raw.into_iter()
+        .map(|r| {
+            let time = chrono::DateTime::parse_from_rfc3339(&r.time)
+                .with_context(|| format!("snapshot {} has bad time {:?}", r.id, r.time))?
+                .with_timezone(&chrono::Utc);
+            if r.id.len() != 64 || hex::decode(&r.id).is_err() {
+                bail!("unexpected restic snapshot id {:?}", r.id);
+            }
+            Ok(Snapshot { id: r.id, time, hostname: r.hostname, paths: r.paths, tags: r.tags.unwrap_or_default() })
+        })
+        .collect()
+}
+
+impl Backend for Restic {
+    fn kind(&self) -> &'static str {
+        "restic"
+    }
+
+    fn location(&self) -> String {
+        redact_location(&self.cfg.repository)
+    }
+
+    fn version(&self) -> Result<String> {
+        let out = exec::run_ok(Command::new(self.binary()).arg("version"), Some(Duration::from_secs(30)))?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn snapshots(&self) -> Result<Vec<Snapshot>> {
+        let mut c = self.command()?;
+        c.args(["snapshots", "--json"]);
+        if let Some(h) = &self.cfg.host {
+            c.args(["--host", h]);
+        }
+        for t in &self.cfg.tags {
+            c.args(["--tag", t]);
+        }
+        for p in &self.cfg.paths {
+            c.args(["--path", p]);
+        }
+        let out = exec::run_ok(&mut c, Some(Duration::from_secs(600)))?;
+        parse_snapshots(&out.stdout)
+    }
+
+    fn restore(&self, snap: &Snapshot, target: &Path, include: &[String]) -> Result<RestoreStats> {
+        let mut c = self.command()?;
+        c.arg("restore").arg(&snap.id).arg("--target").arg(target);
+        for i in include {
+            c.args(["--include", i]);
+        }
+        exec::run_ok(&mut c, None)?;
+        let mut stats = RestoreStats::default();
+        for e in walkdir::WalkDir::new(target).follow_links(false) {
+            let e = e?;
+            if e.file_type().is_file() {
+                stats.files += 1;
+                stats.bytes += e.metadata()?.len();
+            }
+        }
+        Ok(stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_restic_json() {
+        let j = br#"[{"time":"2026-12-04T10:00:00.123456789+05:30","tree":"aa","paths":["/data"],
+            "hostname":"db-1","username":"root","tags":["pg"],
+            "id":"4bba301e4f8a7e8d35a4a1d1e4c35c1a2b9f1c4f2a0e0bb5e8a8f1e7a9c2d3e4","short_id":"4bba301e"},
+            {"time":"2026-12-03T10:00:00Z","tree":"bb","paths":["/data"],
+            "id":"5bba301e4f8a7e8d35a4a1d1e4c35c1a2b9f1c4f2a0e0bb5e8a8f1e7a9c2d3e4"}]"#;
+        let s = parse_snapshots(j).unwrap();
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].time.to_rfc3339(), "2026-12-04T04:30:00.123456789+00:00");
+        assert_eq!(s[0].tags, vec!["pg"]);
+        assert!(s[1].tags.is_empty());
+    }
+
+    #[test]
+    fn rejects_garbage_ids() {
+        let j = br#"[{"time":"2026-12-03T10:00:00Z","id":"../../x"}]"#;
+        assert!(parse_snapshots(j).is_err());
+    }
+}

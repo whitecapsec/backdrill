@@ -1,0 +1,37 @@
+[package]
+name = "backdrill"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Restore CI for backups: scheduled restore drills with assertions, measured RTO, Prometheus metrics and signed, hash-chained recovery evidence."
+license = "Apache-2.0"
+repository = "https://github.com/rootbid/fix-bt"
+readme = "README.md"
+keywords = ["backup", "restore", "restic", "disaster-recovery", "attestation"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+humantime = "2"
+rand = "0.8"
+rand_chacha = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+toml = "0.8"
+wait-timeout = "0.2"
+walkdir = "2"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+
+[profile.release]
+lto = "thin"
+strip = true

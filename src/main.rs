@@ -1,0 +1,266 @@
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use ed25519_dalek::VerifyingKey;
+
+use backdrill::evidence::{self, Ledger, Verdict};
+use backdrill::policy::Policy;
+use backdrill::{attest, drill, metrics, report, status};
+
+/// Restore CI for backups: prove they come back, with signed evidence.
+#[derive(Parser)]
+#[command(name = "backdrill", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Print an annotated example policy.
+    Init,
+    /// Generate an Ed25519 signing key (KEY, mode 0600) and its public key (KEY.pub).
+    Keygen {
+        #[arg(long, default_value = "backdrill.key")]
+        out: PathBuf,
+    },
+    /// Parse and validate a policy file.
+    Validate {
+        #[arg(short, long, default_value = "backdrill.toml")]
+        config: PathBuf,
+    },
+    /// Run restore drills and append signed evidence. Exit 1 if any drill fails.
+    Run {
+        #[arg(short, long, default_value = "backdrill.toml")]
+        config: PathBuf,
+        /// Only these assets (repeatable). Default: all.
+        #[arg(long = "asset")]
+        assets: Vec<String>,
+        /// Print the signed statement(s) as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check every asset against its policy using verified evidence. Exit 1 if any is non-compliant.
+    Status {
+        #[arg(short, long, default_value = "backdrill.toml")]
+        config: PathBuf,
+        /// Trusted public key(s). Default: the signing key's .pub file.
+        #[arg(long)]
+        pubkey: Vec<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify evidence: individual envelope files, or whole ledger chains.
+    Verify {
+        /// Trusted public key(s).
+        #[arg(long, required = true)]
+        pubkey: Vec<PathBuf>,
+        /// Ledger directory to verify (every asset's chain).
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+        /// Individual `.dsse.json` envelope files.
+        files: Vec<PathBuf>,
+    },
+    /// Render an audit report (Markdown) from verified evidence.
+    Report {
+        #[arg(short, long, default_value = "backdrill.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        pubkey: Vec<PathBuf>,
+        /// Look-back window, e.g. 90d.
+        #[arg(long, default_value = "90d", value_parser = humantime::parse_duration)]
+        since: Duration,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Write a canary file (RFC 3339 timestamp). Run right before each backup.
+    Canary { path: PathBuf },
+}
+
+fn main() -> ExitCode {
+    match real_main() {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("backdrill: error: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn real_main() -> Result<ExitCode> {
+    match Cli::parse().cmd {
+        Cmd::Init => {
+            print!("{}", include_str!("../examples/policy.toml"));
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Keygen { out } => {
+            let vk = attest::generate_keypair(&out)?;
+            println!("wrote {} (secret, 0600) and {}", out.display(), out.with_extension("pub").display());
+            println!("keyid {}", attest::keyid(&vk));
+            println!("Keep the secret key off the backup host if you can; anyone holding it can forge evidence.");
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Validate { config } => {
+            let p = Policy::load(&config)?;
+            for a in &p.assets {
+                if a.checks.is_empty() {
+                    eprintln!("warning: asset {} has no checks; a drill will only prove that files came back", a.name);
+                }
+            }
+            println!("ok: {} asset(s)", p.assets.len());
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Run { config, assets, json } => cmd_run(&config, &assets, json),
+        Cmd::Status { config, pubkey, json } => {
+            let policy = Policy::load(&config)?;
+            let keys = trusted_keys(&policy, &pubkey)?;
+            let st = status::evaluate(&policy, &keys, chrono::Utc::now());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!("{:<24} {:<6} {:>5}  {:<20}  REASON", "ASSET", "OK", "RUNS", "LAST PASS");
+                for s in &st {
+                    let last = s.last_pass.map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or("-".into());
+                    let ok = if s.compliant { "yes" } else { "NO" };
+                    println!("{:<24} {:<6} {:>5}  {:<20}  {}", s.asset, ok, s.runs, last, s.reason);
+                }
+            }
+            Ok(if st.iter().all(|s| s.compliant) { ExitCode::SUCCESS } else { ExitCode::from(1) })
+        }
+        Cmd::Verify { pubkey, ledger, files } => {
+            let keys = load_keys(&pubkey)?;
+            if ledger.is_none() && files.is_empty() {
+                bail!("give envelope files or --ledger DIR");
+            }
+            let mut bad = false;
+            for f in &files {
+                let res = evidence::read_envelope(f).and_then(|env| attest::verify(&env, &keys)).and_then(|payload| {
+                    let st: evidence::DrillStatement = serde_json::from_slice(&payload)?;
+                    evidence::check_statement(&st)?;
+                    Ok(st)
+                });
+                match res {
+                    Ok(st) => println!(
+                        "ok   {}  asset={} seq={} verdict={:?}",
+                        f.display(),
+                        st.predicate.asset,
+                        st.predicate.chain.sequence,
+                        st.predicate.verdict
+                    ),
+                    Err(e) => {
+                        bad = true;
+                        println!("FAIL {}  {e:#}", f.display());
+                    }
+                }
+            }
+            if let Some(dir) = ledger {
+                let l = Ledger::new(&dir);
+                for a in l.assets()? {
+                    match l.verify(&a, &keys) {
+                        Ok(entries) => println!(
+                            "ok   {a}: {} run(s), head {}",
+                            entries.len(),
+                            entries.last().map(|e| e.digest.as_str()).unwrap_or("-")
+                        ),
+                        Err(e) => {
+                            bad = true;
+                            println!("FAIL {a}: {e:#}");
+                        }
+                    }
+                }
+            }
+            Ok(if bad { ExitCode::from(1) } else { ExitCode::SUCCESS })
+        }
+        Cmd::Report { config, pubkey, since, out } => {
+            let policy = Policy::load(&config)?;
+            let keys = trusted_keys(&policy, &pubkey)?;
+            let l = Ledger::new(&policy.evidence.dir);
+            let ledgers: Vec<report::AssetLedger> = policy
+                .assets
+                .iter()
+                .map(|a| report::AssetLedger { asset: a.name.clone(), entries: l.verify(&a.name, &keys) })
+                .collect();
+            let now = chrono::Utc::now();
+            let md = report::markdown(&policy, &ledgers, now - chrono::Duration::from_std(since)?, now);
+            match out {
+                Some(p) => std::fs::write(&p, md).with_context(|| format!("writing {}", p.display()))?,
+                None => print!("{md}"),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Canary { path } => {
+            let tmp = path.with_extension("backdrill-tmp");
+            std::fs::write(&tmp, format!("{}\n", chrono::Utc::now().to_rfc3339()))?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn cmd_run(config: &Path, only: &[String], json: bool) -> Result<ExitCode> {
+    let policy = Policy::load(config)?;
+    for name in only {
+        if policy.asset(name).is_none() {
+            bail!("unknown asset {name:?}");
+        }
+    }
+    let sk = attest::load_signing_key(&policy.evidence.signing_key)?;
+    let vk = sk.verifying_key();
+    let mut all_pass = true;
+    for asset in policy.assets.iter().filter(|a| only.is_empty() || only.contains(&a.name)) {
+        let out = drill::run_asset(&policy, asset, &sk)?;
+        let p = &out.statement.predicate;
+        all_pass &= p.verdict == Verdict::Pass;
+
+        if let Some(dir) = &policy.evidence.metrics_dir {
+            let verified = Ledger::new(&policy.evidence.dir).verify(&asset.name, &[vk]);
+            let body = metrics::render(&metrics::Snapshot {
+                statement: &out.statement,
+                last_success: verified.as_ref().ok().and_then(|e| metrics::last_success(e)),
+                ledger_valid: verified.is_ok(),
+            });
+            metrics::write(dir, &asset.name, &body)?;
+        }
+
+        if json {
+            println!("{}", serde_json::to_string_pretty(&out.statement)?);
+        } else {
+            let verdict = if p.verdict == Verdict::Pass { "PASS" } else { "FAIL" };
+            println!("{verdict} {} (seq {}, {} drill(s)) -> {}", asset.name, p.chain.sequence, p.drills.len(), out.path.display());
+            for d in &p.drills {
+                println!(
+                    "  {:?} {} restored {} files / {} bytes in {} ms ({:?}), total {} ms",
+                    d.pick,
+                    &d.snapshot.id[..12],
+                    d.restore.files,
+                    d.restore.bytes,
+                    d.restore.duration_ms,
+                    d.scope,
+                    d.total_ms
+                );
+                for c in &d.checks {
+                    println!("    [{}] {}: {}", if c.passed { "ok" } else { "FAIL" }, c.kind, c.detail);
+                }
+            }
+            for f in &p.failures {
+                println!("  ! {f}");
+            }
+        }
+    }
+    Ok(if all_pass { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+fn load_keys(paths: &[PathBuf]) -> Result<Vec<VerifyingKey>> {
+    paths.iter().map(|p| attest::load_verifying_key(p)).collect()
+}
+
+fn trusted_keys(policy: &Policy, explicit: &[PathBuf]) -> Result<Vec<VerifyingKey>> {
+    if !explicit.is_empty() {
+        return load_keys(explicit);
+    }
+    let p = policy.evidence.signing_key.with_extension("pub");
+    Ok(vec![attest::load_verifying_key(&p).with_context(|| "pass --pubkey or keep KEY.pub next to the signing key")?])
+}

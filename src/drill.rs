@@ -1,0 +1,203 @@
+//! One drill run for one asset: list snapshots, check RPO, pick snapshots,
+//! restore each into a private scratch dir, run checks, time it, and append
+//! signed evidence. Infrastructure errors are recorded as failed drills, not
+//! swallowed: "we could not prove it" is the finding.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use ed25519_dalek::SigningKey;
+use rand::RngCore;
+use sha2::{Digest, Sha256};
+
+use crate::attest::{self, Statement, Subject};
+use crate::backend::{self, Backend, Snapshot};
+use crate::checks::{self, Ctx};
+use crate::evidence::*;
+use crate::policy::{Asset, Policy};
+use crate::select;
+
+pub struct Outcome {
+    pub statement: DrillStatement,
+    pub path: PathBuf,
+}
+
+pub fn run_asset(policy: &Policy, asset: &Asset, sk: &SigningKey) -> Result<Outcome> {
+    let backend = backend::from_source(&asset.source);
+    run_with_backend(policy, asset, sk, backend.as_ref())
+}
+
+pub fn run_with_backend(policy: &Policy, asset: &Asset, sk: &SigningKey, backend: &dyn Backend) -> Result<Outcome> {
+    let started_at = Utc::now();
+    let mut rng = rand::rngs::OsRng;
+    let run_id = format!("{:016x}", rng.next_u64());
+    let seed = rng.next_u64();
+    let mut failures: Vec<String> = Vec::new();
+
+    let version = backend.version().unwrap_or_else(|e| {
+        failures.push(format!("backend unavailable: {e:#}"));
+        "unknown".into()
+    });
+
+    let snapshots: Vec<Snapshot> = if failures.is_empty() {
+        backend.snapshots().unwrap_or_else(|e| {
+            failures.push(format!("listing snapshots failed: {e:#}"));
+            vec![]
+        })
+    } else {
+        vec![]
+    };
+    if failures.is_empty() && snapshots.is_empty() {
+        failures.push("no snapshots match the source filters".into());
+    }
+
+    // RPO is judged on the newest snapshot, regardless of which ones we drill.
+    let latest = snapshots.iter().map(|s| s.time).max();
+    let age = latest.map(|t| (started_at - t).num_seconds());
+    let rpo_met = age.is_some_and(|a| a <= asset.slo.rpo.as_secs() as i64);
+    if let Some(a) = age {
+        if !rpo_met {
+            failures.push(format!(
+                "RPO missed: newest snapshot is {} old (RPO {})",
+                humantime::format_duration(std::time::Duration::from_secs(a.max(0) as u64)),
+                humantime::format_duration(asset.slo.rpo)
+            ));
+        }
+    }
+
+    let picked = select::pick(&snapshots, &asset.drill.pick, seed);
+    let scratch_base = policy.evidence.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&scratch_base).ok();
+
+    let mut drills = Vec::new();
+    for p in picked {
+        let d = drill_one(asset, backend, &p, &scratch_base);
+        if !d.passed {
+            let why: Vec<String> = std::iter::once(d.restore.error.clone())
+                .flatten()
+                .chain(d.checks.iter().filter(|c| !c.passed).map(|c| format!("{}: {}", c.kind, c.detail)))
+                .chain((d.rto_met == Some(false)).then(|| format!("RTO missed: took {} ms", d.total_ms)))
+                .collect();
+            failures.push(format!("snapshot {} ({:?}) failed: {}", &d.snapshot.id[..8], d.pick, why.join("; ")));
+        }
+        drills.push(d);
+    }
+
+    let mut ids: Vec<&str> = snapshots.iter().map(|s| s.id.as_str()).collect();
+    ids.sort();
+    let selection = Selection {
+        seed,
+        candidates: snapshots.len(),
+        candidates_digest: attest::digest_bytes(ids.join("\n").as_bytes()),
+    };
+
+    let location = backend.location();
+    let mut subject: Vec<Subject> = drills
+        .iter()
+        .map(|d| Subject {
+            name: format!("{}:{}#{}", backend.kind(), location, d.snapshot.id),
+            digest: BTreeMap::from([("sha256".to_string(), d.snapshot.id.clone())]),
+        })
+        .collect();
+    if subject.is_empty() {
+        subject.push(Subject {
+            name: format!("backdrill-asset:{}", asset.name),
+            digest: BTreeMap::from([("sha256".to_string(), hex::encode(Sha256::digest(asset.name.as_bytes())))]),
+        });
+    }
+
+    let ledger = Ledger::new(&policy.evidence.dir);
+    let chain = ledger.next_link(&asset.name).context("reading ledger head")?;
+    let verdict = if failures.is_empty() && !drills.is_empty() { Verdict::Pass } else { Verdict::Fail };
+
+    let statement = Statement {
+        type_: attest::STATEMENT_TYPE.into(),
+        subject,
+        predicate_type: attest::PREDICATE_TYPE.into(),
+        predicate: DrillPredicate {
+            asset: asset.name.clone(),
+            owner: asset.owner.clone(),
+            controls: asset.controls.clone(),
+            run_id,
+            started_at,
+            finished_at: Utc::now(),
+            runner: Runner { tool: "backdrill".into(), version: env!("CARGO_PKG_VERSION").into(), host: hostname() },
+            backend: BackendInfo { kind: backend.kind().into(), version, location },
+            slo: SloInfo {
+                rpo_seconds: asset.slo.rpo.as_secs(),
+                rto_seconds: asset.slo.rto.map(|d| d.as_secs()),
+                test_interval_seconds: asset.slo.test_interval.as_secs(),
+            },
+            selection,
+            rpo: RpoResult { latest_snapshot_time: latest, age_seconds: age, met: rpo_met },
+            drills,
+            verdict,
+            failures,
+            chain,
+        },
+    };
+    let path = ledger.append(&statement, sk)?;
+    Ok(Outcome { statement, path })
+}
+
+fn drill_one(asset: &Asset, backend: &dyn Backend, p: &select::Picked, scratch_base: &std::path::Path) -> Drill {
+    let scope = if asset.drill.include.is_empty() { Scope::Full } else { Scope::Partial };
+    let mut drill = Drill {
+        pick: p.pick,
+        snapshot: p.snapshot.clone(),
+        scope,
+        include: asset.drill.include.clone(),
+        restore: RestoreResult { ok: false, duration_ms: 0, files: 0, bytes: 0, error: None },
+        checks: vec![],
+        total_ms: 0,
+        rto_met: None,
+        passed: false,
+    };
+    // tempfile creates the directory 0700: restored data may be sensitive.
+    let scratch = match tempfile::Builder::new().prefix("backdrill-").tempdir_in(scratch_base) {
+        Ok(s) => s,
+        Err(e) => {
+            drill.restore.error = Some(format!("creating scratch dir: {e}"));
+            return drill;
+        }
+    };
+    let restore_root = scratch.path().join("restore");
+    let work = scratch.path().join("work");
+    let _ = std::fs::create_dir_all(&work);
+
+    let start = Instant::now();
+    match backend.restore(&p.snapshot, &restore_root, &asset.drill.include) {
+        Ok(stats) => {
+            drill.restore.ok = stats.files > 0;
+            drill.restore.files = stats.files;
+            drill.restore.bytes = stats.bytes;
+            if stats.files == 0 {
+                drill.restore.error = Some("restore produced no files".into());
+            }
+        }
+        Err(e) => drill.restore.error = Some(format!("restore failed: {e:#}")),
+    }
+    drill.restore.duration_ms = start.elapsed().as_millis() as u64;
+
+    if drill.restore.ok {
+        let ctx = Ctx { restore_root: &restore_root, snapshot: &p.snapshot, asset: &asset.name, scratch: &work };
+        drill.checks = asset.checks.iter().map(|c| checks::run(c, &ctx)).collect();
+    }
+    drill.total_ms = start.elapsed().as_millis() as u64;
+    if let (Some(rto), Scope::Full) = (asset.slo.rto, scope) {
+        drill.rto_met = Some(drill.total_ms as u128 <= rto.as_millis());
+    }
+    drill.passed = drill.restore.ok && drill.checks.iter().all(|c| c.passed) && drill.rto_met != Some(false);
+    drill
+}
+
+pub fn hostname() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|s| s.trim().to_string()))
+        .unwrap_or_else(|| "unknown".into())
+}

@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install restic
+        run: sudo apt-get update && sudo apt-get install -y restic
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      # Run as root so the Postgres check can drop privileges with runuser,
+      # exactly as it does on a real backup host.
+      - run: cargo build --tests
+      - run: sudo -E env "PATH=$PATH" cargo test

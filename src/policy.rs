@@ -1,0 +1,359 @@
+//! Policy-as-code: the TOML file that declares each asset's recovery SLOs,
+//! where its backups live, and what a successful restore must prove.
+
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Serde helper for human durations such as `"30m"`, `"24h"`, `"7d"`.
+pub mod hduration {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&humantime::format_duration(*d).to_string())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        let s = String::deserialize(d)?;
+        humantime::parse_duration(&s).map_err(serde::de::Error::custom)
+    }
+    pub mod option {
+        use super::*;
+        pub fn serialize<S: Serializer>(d: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
+            match d {
+                Some(d) => super::serialize(d, s),
+                None => s.serialize_none(),
+            }
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+            let s: Option<String> = Option::deserialize(d)?;
+            s.map(|s| humantime::parse_duration(&s).map_err(serde::de::Error::custom))
+                .transpose()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    pub evidence: EvidenceConfig,
+    #[serde(rename = "asset", default)]
+    pub assets: Vec<Asset>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceConfig {
+    /// Directory holding the hash-chained, signed attestation ledger.
+    pub dir: PathBuf,
+    /// Ed25519 secret key file produced by `backdrill keygen`.
+    pub signing_key: PathBuf,
+    /// Optional Prometheus node_exporter textfile-collector directory.
+    #[serde(default)]
+    pub metrics_dir: Option<PathBuf>,
+    /// Scratch area for restores. Defaults to the system temp dir.
+    #[serde(default)]
+    pub scratch_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asset {
+    pub name: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Control IDs this drill produces evidence for, e.g. `"CIS:11.5"`.
+    #[serde(default)]
+    pub controls: Vec<String>,
+    pub slo: Slo,
+    pub source: Source,
+    #[serde(default)]
+    pub drill: DrillConfig,
+    #[serde(rename = "check", default)]
+    pub checks: Vec<Check>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slo {
+    /// Newest snapshot must be younger than this (recovery point objective).
+    #[serde(with = "hduration")]
+    pub rpo: Duration,
+    /// Restore + checks must finish within this (recovery time objective).
+    #[serde(with = "hduration::option", default)]
+    pub rto: Option<Duration>,
+    /// A passing drill must exist within this window (e.g. CIS 11.5: 90d).
+    #[serde(with = "hduration")]
+    pub test_interval: Duration,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Source {
+    Restic(ResticSource),
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResticSource {
+    pub repository: String,
+    /// Path to the restic binary. Defaults to `restic` on PATH.
+    #[serde(default)]
+    pub binary: Option<PathBuf>,
+    #[serde(default)]
+    pub password_env: Option<String>,
+    #[serde(default)]
+    pub password_file: Option<PathBuf>,
+    #[serde(default)]
+    pub password_command: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Pass `--no-lock` so the runner works with read-only storage
+    /// credentials. On by default: a restore drill must never be able to
+    /// modify or delete the repository it is testing.
+    #[serde(default = "default_true")]
+    pub no_lock: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pick {
+    /// The newest snapshot: proves the current RPO is real.
+    Latest,
+    /// A uniformly random older snapshot: proves retention still restores.
+    Random,
+    /// The oldest snapshot: proves the far end of retention.
+    Oldest,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrillConfig {
+    #[serde(default = "default_pick")]
+    pub pick: Vec<Pick>,
+    /// Restore only these snapshot paths (sampled restore). Empty = full.
+    #[serde(default)]
+    pub include: Vec<String>,
+}
+
+impl Default for DrillConfig {
+    fn default() -> Self {
+        Self { pick: default_pick(), include: vec![] }
+    }
+}
+
+fn default_pick() -> Vec<Pick> {
+    vec![Pick::Latest, Pick::Random]
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Check {
+    /// File must exist in the restored tree.
+    Exists { path: String },
+    /// File content must match a SHA-256 digest (hex).
+    Sha256 { path: String, digest: String },
+    /// Restored tree must hold at least this much (catches truncated backups).
+    Size {
+        #[serde(default)]
+        min_files: Option<u64>,
+        #[serde(default)]
+        min_bytes: Option<u64>,
+    },
+    /// Canary file written by `backdrill canary` just before the backup.
+    /// Its timestamp must be within `max_lag` of the snapshot time; this
+    /// catches backups that ran but captured stale data (e.g. a failed dump).
+    Canary {
+        path: String,
+        #[serde(with = "hduration")]
+        max_lag: Duration,
+    },
+    /// Ransomware heuristic: share of restored files that look encrypted.
+    Entropy {
+        #[serde(default = "default_entropy_ratio")]
+        max_ratio: f64,
+        #[serde(default = "default_entropy_bits")]
+        threshold_bits: f64,
+        #[serde(default = "default_entropy_sample")]
+        sample_files: usize,
+    },
+    /// Arbitrary command; exit 0 = pass. Gets BACKDRILL_RESTORE_DIR etc.
+    Command {
+        run: String,
+        #[serde(with = "hduration::option", default)]
+        timeout: Option<Duration>,
+    },
+    /// Load a pg_dump file into a throwaway Postgres and run SQL assertions.
+    Postgres(PostgresCheck),
+}
+
+fn default_entropy_ratio() -> f64 {
+    0.2
+}
+fn default_entropy_bits() -> f64 {
+    7.5
+}
+fn default_entropy_sample() -> usize {
+    500
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresCheck {
+    /// Snapshot path of the dump (plain SQL or `pg_dump -Fc` custom format).
+    pub dump: String,
+    /// Directory with initdb/pg_ctl/psql/pg_restore. Defaults to PATH.
+    #[serde(default)]
+    pub bin_dir: Option<PathBuf>,
+    /// Drop privileges to this OS user (Postgres refuses to run as root).
+    #[serde(default)]
+    pub run_as: Option<String>,
+    #[serde(with = "hduration::option", default)]
+    pub timeout: Option<Duration>,
+    #[serde(default)]
+    pub queries: Vec<SqlAssertion>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SqlAssertion {
+    pub sql: String,
+    /// `">= 1000"`, `"= 0"`, `"< 5"`, `"!= 0"`, or a literal string to match.
+    pub expect: String,
+}
+
+impl Check {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Check::Exists { .. } => "exists",
+            Check::Sha256 { .. } => "sha256",
+            Check::Size { .. } => "size",
+            Check::Canary { .. } => "canary",
+            Check::Entropy { .. } => "entropy",
+            Check::Command { .. } => "command",
+            Check::Postgres(_) => "postgres",
+        }
+    }
+}
+
+impl Policy {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading policy {}", path.display()))?;
+        let policy: Policy =
+            toml::from_str(&raw).with_context(|| format!("parsing policy {}", path.display()))?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let mut names = HashSet::new();
+        for a in &self.assets {
+            if !is_safe_name(&a.name) {
+                bail!("asset name {:?} must match [A-Za-z0-9._-]+", a.name);
+            }
+            if !names.insert(a.name.as_str()) {
+                bail!("duplicate asset name {:?}", a.name);
+            }
+            if a.drill.pick.is_empty() {
+                bail!("asset {}: drill.pick must not be empty", a.name);
+            }
+            match &a.source {
+                Source::Restic(r) => {
+                    let n = [r.password_env.is_some(), r.password_file.is_some(), r.password_command.is_some()]
+                        .iter()
+                        .filter(|x| **x)
+                        .count();
+                    if n > 1 {
+                        bail!("asset {}: set at most one of password_env/password_file/password_command", a.name);
+                    }
+                }
+            }
+            for c in &a.checks {
+                let paths: Vec<&str> = match c {
+                    Check::Exists { path } | Check::Sha256 { path, .. } | Check::Canary { path, .. } => vec![path],
+                    Check::Postgres(p) => vec![&p.dump],
+                    _ => vec![],
+                };
+                for p in paths {
+                    snapshot_rel(p).with_context(|| format!("asset {}: check {}", a.name, c.kind()))?;
+                }
+                if let Check::Sha256 { digest, .. } = c {
+                    if digest.len() != 64 || hex::decode(digest).is_err() {
+                        bail!("asset {}: sha256 digest must be 64 hex chars", a.name);
+                    }
+                }
+                if let Check::Entropy { max_ratio, .. } = c {
+                    if !(0.0..=1.0).contains(max_ratio) {
+                        bail!("asset {}: entropy max_ratio must be within 0..=1", a.name);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn asset(&self, name: &str) -> Option<&Asset> {
+        self.assets.iter().find(|a| a.name == name)
+    }
+}
+
+pub fn is_safe_name(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) && s != "." && s != ".."
+}
+
+/// Convert an absolute snapshot path (`/var/backup/db.dump`) into a path
+/// relative to the restore root, refusing anything that could escape it.
+pub fn snapshot_rel(p: &str) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for c in Path::new(p).components() {
+        match c {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(s) => out.push(s),
+            Component::ParentDir | Component::Prefix(_) => bail!("path {p:?} must not contain '..' or a drive prefix"),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        bail!("path {p:?} is empty");
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../examples/policy.toml");
+
+    #[test]
+    fn example_policy_parses() {
+        let p: Policy = toml::from_str(EXAMPLE).unwrap();
+        p.validate().unwrap();
+        assert!(!p.assets.is_empty());
+    }
+
+    #[test]
+    fn rejects_traversal() {
+        assert!(snapshot_rel("/../etc/passwd").is_err());
+        assert!(snapshot_rel("a/../../b").is_err());
+        assert_eq!(snapshot_rel("/var/backup/x").unwrap(), PathBuf::from("var/backup/x"));
+    }
+
+    #[test]
+    fn rejects_bad_names() {
+        assert!(!is_safe_name("../x"));
+        assert!(!is_safe_name(""));
+        assert!(is_safe_name("orders-db_1.prod"));
+    }
+}
