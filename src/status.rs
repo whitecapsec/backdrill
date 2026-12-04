@@ -61,7 +61,9 @@ pub fn evaluate(policy: &Policy, trusted: &[VerifyingKey], now: DateTime<Utc>) -
                 Some(t) if now - t > window => {
                     s.reason = format!(
                         "last passing drill {} ago exceeds test interval {}",
-                        humantime::format_duration(std::time::Duration::from_secs((now - t).num_seconds().max(0) as u64)),
+                        humantime::format_duration(std::time::Duration::from_secs(
+                            (now - t).num_seconds().max(0) as u64
+                        )),
                         humantime::format_duration(a.slo.test_interval)
                     )
                 }

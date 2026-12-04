@@ -30,8 +30,7 @@ pub mod hduration {
         }
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
             let s: Option<String> = Option::deserialize(d)?;
-            s.map(|s| humantime::parse_duration(&s).map_err(serde::de::Error::custom))
-                .transpose()
+            s.map(|s| humantime::parse_duration(&s).map_err(serde::de::Error::custom)).transpose()
         }
     }
 }
@@ -249,10 +248,8 @@ impl Check {
 
 impl Policy {
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("reading policy {}", path.display()))?;
-        let policy: Policy =
-            toml::from_str(&raw).with_context(|| format!("parsing policy {}", path.display()))?;
+        let raw = std::fs::read_to_string(path).with_context(|| format!("reading policy {}", path.display()))?;
+        let policy: Policy = toml::from_str(&raw).with_context(|| format!("parsing policy {}", path.display()))?;
         policy.validate()?;
         Ok(policy)
     }
@@ -310,7 +307,10 @@ impl Policy {
 }
 
 pub fn is_safe_name(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) && s != "." && s != ".."
+    !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && s != "."
+        && s != ".."
 }
 
 /// Convert an absolute snapshot path (`/var/backup/db.dump`) into a path

@@ -156,8 +156,10 @@ fn drill_one(asset: &Asset, backend: &dyn Backend, p: &select::Picked, scratch_b
         rto_met: None,
         passed: false,
     };
-    // tempfile creates the directory 0700: restored data may be sensitive.
-    let scratch = match tempfile::Builder::new().prefix("backdrill-").tempdir_in(scratch_base) {
+    // Restored data may be sensitive: force 0700. tempfile applies no mode of
+    // its own (the default is 0777 & umask, typically world-readable 0755).
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    let scratch = match tempfile::Builder::new().prefix("backdrill-").permissions(private).tempdir_in(scratch_base) {
         Ok(s) => s,
         Err(e) => {
             drill.restore.error = Some(format!("creating scratch dir: {e}"));
@@ -200,4 +202,105 @@ pub fn hostname() -> String {
         .filter(|s| !s.is_empty())
         .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|s| s.trim().to_string()))
         .unwrap_or_else(|| "unknown".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::RestoreStats;
+    use crate::policy::Policy;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// In-memory backend: two snapshots; restore writes one file and records
+    /// the mode of the scratch dir it was given.
+    struct Fake {
+        seen_mode: std::cell::Cell<u32>,
+        fail_restore: bool,
+    }
+
+    impl Backend for Fake {
+        fn kind(&self) -> &'static str {
+            "fake"
+        }
+        fn location(&self) -> String {
+            "mem://x".into()
+        }
+        fn version(&self) -> Result<String> {
+            Ok("fake 1".into())
+        }
+        fn snapshots(&self) -> Result<Vec<Snapshot>> {
+            let now = Utc::now();
+            Ok((0..2)
+                .map(|i| Snapshot {
+                    id: format!("{:064x}", i + 1),
+                    time: now - chrono::Duration::hours(i),
+                    hostname: None,
+                    paths: vec![],
+                    tags: vec![],
+                })
+                .collect())
+        }
+        fn restore(&self, _s: &Snapshot, target: &Path, _i: &[String]) -> Result<RestoreStats> {
+            let parent = target.parent().unwrap();
+            self.seen_mode.set(std::fs::metadata(parent)?.permissions().mode() & 0o777);
+            if self.fail_restore {
+                anyhow::bail!("disk on fire");
+            }
+            std::fs::create_dir_all(target)?;
+            std::fs::write(target.join("f"), "x")?;
+            Ok(RestoreStats { files: 1, bytes: 1 })
+        }
+    }
+
+    fn policy(dir: &Path) -> Policy {
+        let p: Policy = toml::from_str(&format!(
+            r#"
+[evidence]
+dir = "{d}/ev"
+signing_key = "{d}/k"
+scratch_dir = "{d}/scratch"
+[[asset]]
+name = "a"
+[asset.slo]
+rpo = "1d"
+test_interval = "7d"
+[asset.source]
+type = "restic"
+repository = "/nowhere"
+[[asset.check]]
+type = "exists"
+path = "/f"
+"#,
+            d = dir.display()
+        ))
+        .unwrap();
+        p.validate().unwrap();
+        p
+    }
+
+    #[test]
+    fn scratch_is_private_and_cleaned_and_verdict_passes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = policy(d.path());
+        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let fake = Fake { seen_mode: 0.into(), fail_restore: false };
+        let out = run_with_backend(&p, &p.assets[0], &sk, &fake).unwrap();
+        assert_eq!(fake.seen_mode.get(), 0o700);
+        assert_eq!(out.statement.predicate.verdict, Verdict::Pass, "{:?}", out.statement.predicate.failures);
+        assert_eq!(out.statement.predicate.drills.len(), 2);
+        assert_eq!(std::fs::read_dir(d.path().join("scratch")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn restore_error_is_recorded_as_failure() {
+        let d = tempfile::tempdir().unwrap();
+        let p = policy(d.path());
+        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let fake = Fake { seen_mode: 0.into(), fail_restore: true };
+        let out = run_with_backend(&p, &p.assets[0], &sk, &fake).unwrap();
+        let pr = &out.statement.predicate;
+        assert_eq!(pr.verdict, Verdict::Fail);
+        assert!(pr.failures.iter().any(|f| f.contains("disk on fire")), "{:?}", pr.failures);
+    }
 }

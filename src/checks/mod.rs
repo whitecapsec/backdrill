@@ -84,7 +84,9 @@ fn eval(check: &Check, ctx: &Ctx) -> Result<String> {
             let r = entropy::scan(ctx.restore_root, *threshold_bits, *sample_files)?;
             let detail = format!(
                 "{}/{} sampled files above {threshold_bits} bits/byte (ratio {:.3}, max {max_ratio})",
-                r.high, r.sampled, r.ratio()
+                r.high,
+                r.sampled,
+                r.ratio()
             );
             if r.sampled > 0 && r.ratio() > *max_ratio {
                 bail!("possible encrypted content: {detail}; examples: {}", r.examples.join(", "));

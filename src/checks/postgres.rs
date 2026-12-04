@@ -35,7 +35,10 @@ pub fn run(pg: &PostgresCheck, ctx: &Ctx) -> Result<String> {
     let src = ctx.resolve(&pg.dump)?;
     let meta = fs::metadata(&src).with_context(|| format!("dump {} missing from restore", pg.dump))?;
     if !meta.is_file() {
-        bail!("dump {} is not a regular file (directory-format dumps are not supported; use -Fc or plain SQL)", pg.dump);
+        bail!(
+            "dump {} is not a regular file (directory-format dumps are not supported; use -Fc or plain SQL)",
+            pg.dump
+        );
     }
     let format = Format::detect(&src)?;
     let timeout = pg.timeout.unwrap_or(DEFAULT_TIMEOUT);
@@ -198,9 +201,8 @@ impl Cluster {
     /// are restored on drop. `probe` must be readable by the user afterwards.
     fn grant(&mut self, scratch: &Path, probe: &Path) -> Result<()> {
         let Some(user) = self.run_as.clone() else { return Ok(()) };
-        let parent = scratch.parent().filter(|p| {
-            p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("backdrill-"))
-        });
+        let parent =
+            scratch.parent().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("backdrill-")));
         for d in std::iter::once(scratch).chain(parent) {
             let mode = fs::metadata(d)?.permissions().mode() & 0o7777;
             if mode & 0o011 != 0o011 {
@@ -409,10 +411,7 @@ fn plain_dump_roles(path: &Path) -> Result<BTreeSet<String>> {
 fn role_name(n: &str) -> bool {
     let bare = n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    let quoted = n.len() > 2
-        && n.starts_with('"')
-        && n.ends_with('"')
-        && !n[1..n.len() - 1].contains(['"', '$']);
+    let quoted = n.len() > 2 && n.starts_with('"') && n.ends_with('"') && !n[1..n.len() - 1].contains(['"', '$']);
     (bare || quoted) && n != "postgres" && !n.trim_start_matches('"').starts_with("pg_")
 }
 
@@ -548,7 +547,8 @@ mod tests {
         fs::create_dir_all(restore.join("var/backup")).unwrap();
         fs::create_dir(&work).unwrap();
         fs::write(restore.join("var/backup/db.dump"), dump).unwrap();
-        let snap = Snapshot { id: "0".repeat(64), time: chrono::Utc::now(), hostname: None, paths: vec![], tags: vec![] };
+        let snap =
+            Snapshot { id: "0".repeat(64), time: chrono::Utc::now(), hostname: None, paths: vec![], tags: vec![] };
         let ctx = Ctx { restore_root: &restore, snapshot: &snap, asset: "db", scratch: &work };
         let pg = PostgresCheck {
             dump: "/var/backup/db.dump".into(),
@@ -626,11 +626,15 @@ mod tests {
         }
         let d = tempfile::tempdir().unwrap();
         fs::write(d.path().join("db.sql"), "SELECT 1;").unwrap();
-        let snap = Snapshot { id: "0".repeat(64), time: chrono::Utc::now(), hostname: None, paths: vec![], tags: vec![] };
+        let snap =
+            Snapshot { id: "0".repeat(64), time: chrono::Utc::now(), hostname: None, paths: vec![], tags: vec![] };
         let ctx = Ctx { restore_root: d.path(), snapshot: &snap, asset: "db", scratch: d.path() };
         let pg = PostgresCheck { dump: "db.sql".into(), bin_dir: None, run_as: None, timeout: None, queries: vec![] };
         let e = run(&pg, &ctx).unwrap_err().to_string();
         assert!(e.contains("run_as"), "{e}");
-        assert!(run(&PostgresCheck { dump: "nope.sql".into(), ..pg }, &ctx).unwrap_err().to_string().contains("missing"));
+        assert!(run(&PostgresCheck { dump: "nope.sql".into(), ..pg }, &ctx)
+            .unwrap_err()
+            .to_string()
+            .contains("missing"));
     }
 }

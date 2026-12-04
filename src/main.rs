@@ -229,7 +229,13 @@ fn cmd_run(config: &Path, only: &[String], json: bool) -> Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&out.statement)?);
         } else {
             let verdict = if p.verdict == Verdict::Pass { "PASS" } else { "FAIL" };
-            println!("{verdict} {} (seq {}, {} drill(s)) -> {}", asset.name, p.chain.sequence, p.drills.len(), out.path.display());
+            println!(
+                "{verdict} {} (seq {}, {} drill(s)) -> {}",
+                asset.name,
+                p.chain.sequence,
+                p.drills.len(),
+                out.path.display()
+            );
             for d in &p.drills {
                 println!(
                     "  {:?} {} restored {} files / {} bytes in {} ms ({:?}), total {} ms",

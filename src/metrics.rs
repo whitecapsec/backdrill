@@ -20,14 +20,23 @@ pub fn render(s: &Snapshot) -> String {
     let l = format!("asset=\"{}\"", escape(&p.asset));
     let mut o = String::new();
     let mut g = |name: &str, help: &str, v: String| {
-        let _ = writeln!(o, "# HELP backdrill_{name} {help}\n# TYPE backdrill_{name} gauge\nbackdrill_{name}{{{l}}} {v}");
+        let _ =
+            writeln!(o, "# HELP backdrill_{name} {help}\n# TYPE backdrill_{name} gauge\nbackdrill_{name}{{{l}}} {v}");
     };
     g("last_run_timestamp_seconds", "Unix time the last drill finished.", p.finished_at.timestamp().to_string());
-    g("last_run_success", "1 if the last drill passed every check and SLO.", u8::from(p.verdict == Verdict::Pass).to_string());
+    g(
+        "last_run_success",
+        "1 if the last drill passed every check and SLO.",
+        u8::from(p.verdict == Verdict::Pass).to_string(),
+    );
     if let Some(t) = s.last_success {
         g("last_success_timestamp_seconds", "Unix time of the last passing drill.", t.to_string());
     }
-    g("ledger_valid", "1 if every signature and chain link in the evidence ledger verifies.", u8::from(s.ledger_valid).to_string());
+    g(
+        "ledger_valid",
+        "1 if every signature and chain link in the evidence ledger verifies.",
+        u8::from(s.ledger_valid).to_string(),
+    );
     g("chain_sequence", "Sequence number of the newest ledger entry.", p.chain.sequence.to_string());
     if let Some(a) = p.rpo.age_seconds {
         g("snapshot_age_seconds", "Age of the newest snapshot at drill time.", a.to_string());
@@ -40,7 +49,11 @@ pub fn render(s: &Snapshot) -> String {
     let failed: usize = p.drills.iter().map(|d| d.checks.iter().filter(|c| !c.passed).count()).sum();
     g("checks_failed", "Failed checks in the last run.", failed.to_string());
     if let Some(d) = p.drills.iter().max_by_key(|d| d.total_ms) {
-        g("restore_duration_seconds", "Slowest restore+checks wall time in the last run.", format!("{:.3}", d.total_ms as f64 / 1000.0));
+        g(
+            "restore_duration_seconds",
+            "Slowest restore+checks wall time in the last run.",
+            format!("{:.3}", d.total_ms as f64 / 1000.0),
+        );
         g("restored_bytes", "Bytes restored by the slowest drill.", d.restore.bytes.to_string());
     }
     o

@@ -15,12 +15,8 @@ fn have_restic() -> bool {
 }
 
 fn restic(repo: &Path, args: &[&str]) {
-    let out = Command::new("restic")
-        .env("RESTIC_REPOSITORY", repo)
-        .env("RESTIC_PASSWORD", PW)
-        .args(args)
-        .output()
-        .unwrap();
+    let out =
+        Command::new("restic").env("RESTIC_REPOSITORY", repo).env("RESTIC_PASSWORD", PW).args(args).output().unwrap();
     assert!(out.status.success(), "restic {args:?}: {}", String::from_utf8_lossy(&out.stderr));
 }
 
@@ -130,14 +126,27 @@ fn full_lifecycle() {
 
     // 3. Evidence verifies, the report reflects it, and deleting a run is detected.
     let pubkey = tmp.path().join("runner.pub");
-    bd().args(["verify", "--pubkey"]).arg(&pubkey).arg("--ledger").arg(tmp.path().join("evidence")).assert().success().stdout(contains("2 run(s)"));
+    bd().args(["verify", "--pubkey"])
+        .arg(&pubkey)
+        .arg("--ledger")
+        .arg(tmp.path().join("evidence"))
+        .assert()
+        .success()
+        .stdout(contains("2 run(s)"));
     bd().args(["report", "-c"]).arg(&cfg).assert().success().stdout(contains("files"));
 
-    let mut runs: Vec<_> = std::fs::read_dir(tmp.path().join("evidence/files")).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut runs: Vec<_> =
+        std::fs::read_dir(tmp.path().join("evidence/files")).unwrap().map(|e| e.unwrap().path()).collect();
     runs.sort();
     bd().args(["verify", "--pubkey"]).arg(&pubkey).arg(&runs[1]).assert().success().stdout(contains("verdict=Fail"));
     std::fs::remove_file(&runs[0]).unwrap();
-    bd().args(["verify", "--pubkey"]).arg(&pubkey).arg("--ledger").arg(tmp.path().join("evidence")).assert().code(1).stdout(contains("chain broken"));
+    bd().args(["verify", "--pubkey"])
+        .arg(&pubkey)
+        .arg("--ledger")
+        .arg(tmp.path().join("evidence"))
+        .assert()
+        .code(1)
+        .stdout(contains("chain broken"));
 
     // Scratch restores are cleaned up.
     assert_eq!(std::fs::read_dir(tmp.path().join("scratch")).unwrap().count(), 0);
@@ -178,6 +187,77 @@ fn wrong_password_is_a_recorded_failure() {
     bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
     let cfg = write_policy(tmp.path(), &repo, &data);
     // A drill that cannot even open the repo is a failed drill, with evidence.
-    bd().env("E2E_RESTIC_PASSWORD", "wrong").args(["run", "-c"]).arg(&cfg).assert().code(1).stdout(contains("listing snapshots failed"));
+    bd().env("E2E_RESTIC_PASSWORD", "wrong")
+        .args(["run", "-c"])
+        .arg(&cfg)
+        .assert()
+        .code(1)
+        .stdout(contains("listing snapshots failed"));
     assert_eq!(std::fs::read_dir(tmp.path().join("evidence/files")).unwrap().count(), 1);
+}
+
+#[test]
+fn postgres_dump_through_restic() {
+    let bin = Path::new("/usr/lib/postgresql/16/bin");
+    let root = std::fs::read_to_string("/proc/self/status")
+        .map(|s| s.lines().any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(1) == Some("0")))
+        .unwrap_or(false);
+    let pg_user = Command::new("id").arg("postgres").output().map(|o| o.status.success()).unwrap_or(false);
+    if !have_restic() || !bin.join("initdb").exists() || !root || !pg_user {
+        eprintln!("skipping: needs restic, Postgres 16, root and a postgres user");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    std::fs::create_dir_all(&data).unwrap();
+    let mut sql = String::from("CREATE TABLE orders (id int primary key, total numeric);\n");
+    for i in 1..=1200 {
+        sql.push_str(&format!("INSERT INTO orders VALUES ({i}, {i}.50);\n"));
+    }
+    std::fs::write(data.join("orders.sql"), sql).unwrap();
+    restic(&repo, &["init"]);
+    restic(&repo, &["backup", data.to_str().unwrap()]);
+    bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
+
+    let cfg_for = |expect: &str| {
+        let p = tmp.path().join("pg.toml");
+        std::fs::write(
+            &p,
+            format!(
+                r#"
+[evidence]
+dir = "{d}/evidence"
+signing_key = "{d}/runner.key"
+scratch_dir = "{d}/scratch"
+[[asset]]
+name = "orders"
+[asset.slo]
+rpo = "1h"
+test_interval = "7d"
+[asset.source]
+type = "restic"
+repository = "{repo}"
+password_env = "E2E_RESTIC_PASSWORD"
+[asset.drill]
+pick = ["latest"]
+[[asset.check]]
+type = "postgres"
+dump = "{dump}"
+bin_dir = "{bin}"
+run_as = "postgres"
+timeout = "5m"
+queries = [{{ sql = "select count(*) from orders", expect = "{expect}" }}]
+"#,
+                d = tmp.path().display(),
+                repo = repo.display(),
+                dump = data.join("orders.sql").display(),
+                bin = bin.display(),
+            ),
+        )
+        .unwrap();
+        p
+    };
+    bd().args(["run", "-c"]).arg(cfg_for(">= 1000")).assert().success().stdout(contains("1/1 queries ok"));
+    bd().args(["run", "-c"]).arg(cfg_for(">= 5000")).assert().code(1).stdout(contains("expected >= 5000"));
+    assert_eq!(std::fs::read_dir(tmp.path().join("scratch")).unwrap().count(), 0);
 }

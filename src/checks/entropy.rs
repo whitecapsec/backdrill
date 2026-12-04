@@ -11,8 +11,8 @@ use anyhow::Result;
 /// Extensions whose content is legitimately high-entropy.
 const COMPRESSED: &[&str] = &[
     "7z", "aac", "avif", "br", "bz2", "cab", "crt", "deb", "docx", "enc", "flac", "gif", "gpg", "gz", "heic", "jar",
-    "jpeg", "jpg", "key", "lz", "lz4", "lzma", "m4a", "mkv", "mov", "mp3", "mp4", "odt", "ogg", "opus", "pack",
-    "pdf", "pem", "png", "pptx", "rar", "rpm", "tgz", "webm", "webp", "whl", "xlsx", "xz", "zip", "zst",
+    "jpeg", "jpg", "key", "lz", "lz4", "lzma", "m4a", "mkv", "mov", "mp3", "mp4", "odt", "ogg", "opus", "pack", "pdf",
+    "pem", "png", "pptx", "rar", "rpm", "tgz", "webm", "webp", "whl", "xlsx", "xz", "zip", "zst",
 ];
 const MIN_BYTES: usize = 512;
 const READ_BYTES: usize = 64 * 1024;
@@ -43,10 +43,14 @@ pub fn shannon(bytes: &[u8]) -> f64 {
         counts[*b as usize] += 1;
     }
     let n = bytes.len() as f64;
-    counts.iter().filter(|c| **c > 0).map(|c| {
-        let p = *c as f64 / n;
-        -p * p.log2()
-    }).sum()
+    counts
+        .iter()
+        .filter(|c| **c > 0)
+        .map(|c| {
+            let p = *c as f64 / n;
+            -p * p.log2()
+        })
+        .sum()
 }
 
 /// Sample up to `max_files` candidate files, spread evenly across the tree
