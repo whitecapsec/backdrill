@@ -1,0 +1,195 @@
+name: release
+
+# Push a tag `vX.Y.Z` (matching Cargo.toml's version) to build static Linux
+# binaries and publish a GitHub release. Run it by hand (workflow_dispatch)
+# for a dry run: everything is built, packaged and checksummed and kept as
+# workflow artifacts, but nothing is published.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # This repository uses SHA-256 object IDs. actions/checkout@v4 always
+      # runs a plain `git init` (SHA-1), which cannot fetch a 64-hex commit,
+      # so check out by hand. The token goes in a per-command header, not in
+      # the stored remote URL.
+      - name: Check out (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${REPO}.git"
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$AUTH" -c protocol.version=2 fetch -q --depth=1 origin "$SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Determine version
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          crate_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [ "$EVENT" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            if ! printf '%s' "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "::error::tag must look like v1.2.3 or v1.2.3-rc.1"
+              exit 1
+            fi
+            if [ "${REF_NAME#v}" != "$crate_version" ]; then
+              echo "::error::tag ${REF_NAME} does not match Cargo.toml version ${crate_version}"
+              exit 1
+            fi
+            version="$REF_NAME"
+          else
+            # Dry run: never derive file names from a (user-chosen) branch name.
+            version="dryrun-v${crate_version}-${GITHUB_SHA:0:12}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Release version: ${version}"
+
+  build:
+    needs: meta
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      # cc-rs: use musl-gcc for any C code built for the target (host build
+      # scripts keep the default compiler).
+      TARGET_CC: musl-gcc
+    steps:
+      # Same manual SHA-256 checkout as above (and as ci.yml).
+      - name: Check out (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${REPO}.git"
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$AUTH" -c protocol.version=2 fetch -q --depth=1 origin "$SHA"
+          git checkout -q --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # No build cache on purpose: release binaries are built from scratch so
+      # a cache written by another workflow cannot influence them.
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Check the binary is static and runs
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/backdrill"
+          info="$(file -b "$bin")"
+          echo "$info"
+          case "$info" in
+            *"static-pie linked"* | *"statically linked"*) ;;
+            *) echo "::error::${TARGET} binary is not statically linked"; exit 1 ;;
+          esac
+          "$bin" --version
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="backdrill-${VERSION}-${TARGET}"
+          stage="dist/${name}"
+          mkdir -p "${stage}/examples"
+          install -m 0755 "target/${TARGET}/release/backdrill" "${stage}/backdrill"
+          install -m 0644 LICENSE README.md "${stage}/"
+          install -m 0644 examples/policy.toml "${stage}/examples/"
+          cp -R deploy "${stage}/deploy"
+          # Reproducible archive: fixed order, owner and mtime (commit time).
+          epoch="$(git log -1 --format=%ct)"
+          tar -C dist --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@${epoch}" -cf - "$name" | gzip -n -9 > "dist/${name}.tar.gz"
+          tar -tzvf "dist/${name}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum backdrill-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    # Only a tag push publishes; workflow_dispatch stops after `checksums`.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [meta, checksums]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify checksums
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS
+      - name: Create GitHub release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          flags=()
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$VERSION" \
+            --verify-tag \
+            --title "backdrill ${VERSION}" \
+            --generate-notes \
+            "${flags[@]}" \
+            backdrill-*.tar.gz SHA256SUMS

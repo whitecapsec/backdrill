@@ -1,0 +1,14 @@
+# Optional: hourly `backdrill status` check (see backdrill-status.service).
+
+[Unit]
+Description=Hourly backdrill compliance status check
+Documentation=https://github.com/rootbid/fix-bt/blob/main/docs/install.md
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+Unit=backdrill-status.service
+
+[Install]
+WantedBy=timers.target

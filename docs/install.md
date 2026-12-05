@@ -1,0 +1,276 @@
+# Installing backdrill
+
+From download to a scheduled, alerting restore drill in about ten minutes.
+Linux hosts use the static binary plus a systemd timer; clusters use the
+Kubernetes CronJob in [`deploy/kubernetes/`](../deploy/kubernetes).
+
+You need `restic` on the drill host, read-only credentials for the backup
+repository, and its password. For `postgres` checks you also need the
+Postgres server binaries (same major version as the dumps, or newer) and to
+run backdrill as root.
+
+## 1. Download and verify
+
+Pick the release and your architecture (`x86_64` or `aarch64`):
+
+```bash
+VERSION=v0.1.0
+```
+
+```bash
+TARGET="$(uname -m)-unknown-linux-musl"
+```
+
+```bash
+curl -fLO "https://github.com/rootbid/fix-bt/releases/download/${VERSION}/backdrill-${VERSION}-${TARGET}.tar.gz"
+```
+
+```bash
+curl -fLO "https://github.com/rootbid/fix-bt/releases/download/${VERSION}/SHA256SUMS"
+```
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+```bash
+tar -xzf "backdrill-${VERSION}-${TARGET}.tar.gz"
+```
+
+The archive holds the binary, `LICENSE`, `README.md`,
+`examples/policy.toml` and `deploy/` (systemd units, Kubernetes manifests,
+Dockerfile).
+
+## 2. Install
+
+```bash
+sudo install -m 0755 "backdrill-${VERSION}-${TARGET}/backdrill" /usr/local/bin/backdrill
+```
+
+```bash
+sudo apt-get install -y restic
+```
+
+```bash
+sudo install -d -m 0700 /etc/backdrill
+```
+
+## 3. Signing key
+
+Writes `runner.key` (secret, 0600) and `runner.pub` (give this to auditors):
+
+```bash
+sudo backdrill keygen --out /etc/backdrill/runner.key
+```
+
+Anyone holding the secret key can forge evidence; keep it off the backup
+host if you can and back it up separately.
+
+## 4. Policy and secrets
+
+```bash
+backdrill init | sudo tee /etc/backdrill/backdrill.toml > /dev/null
+```
+
+```bash
+sudoedit /etc/backdrill/backdrill.toml
+```
+
+One `[[asset]]` per thing you must be able to restore; set the repository,
+SLOs (`rpo`, `rto`, `test_interval`) and checks. The annotated example
+explains every field.
+
+Secrets go in an environment file read by the systemd unit
+(`RESTIC_PASSWORD=...`, and **read-only** storage credentials such as
+`AWS_ACCESS_KEY_ID=...` / `AWS_SECRET_ACCESS_KEY=...`, one per line):
+
+```bash
+sudo install -m 0600 /dev/null /etc/backdrill/env
+```
+
+```bash
+sudoedit /etc/backdrill/env
+```
+
+For `postgres` checks, create the dedicated unprivileged `run_as` user
+(never the `postgres` account of a production host):
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin backdrill-pg
+```
+
+## 5. Validate and pre-flight
+
+```bash
+sudo backdrill validate -c /etc/backdrill/backdrill.toml
+```
+
+`backdrill doctor` checks everything a drill depends on before the first
+run: that the storage credentials are read-only, signing key permissions,
+`run_as` safety, scratch space for the largest restore, and that `restic` and
+the Postgres binaries are present. Run it with the same environment file the
+service uses:
+
+```bash
+sudo sh -c 'set -a; . /etc/backdrill/env; exec backdrill doctor -c /etc/backdrill/backdrill.toml'
+```
+
+Fix every `FAIL`; `--strict` also fails on warnings.
+
+## 6. Schedule with systemd
+
+```bash
+sudo install -m 0644 "backdrill-${VERSION}-${TARGET}"/deploy/systemd/backdrill* /etc/systemd/system/
+```
+
+```bash
+sudo systemctl daemon-reload
+```
+
+```bash
+sudo systemctl enable --now backdrill.timer
+```
+
+Run the first drill now and watch it (blocks until the drill finishes):
+
+```bash
+sudo systemctl start backdrill.service
+```
+
+```bash
+journalctl -u backdrill.service -e
+```
+
+The timer runs daily at 04:00 plus up to 2h random delay, and catches up
+after downtime. Change it with `sudo systemctl edit backdrill.timer`.
+
+The service is sandboxed (`ProtectSystem=strict`, private `/tmp`, read-only
+`/home`). It may write only to `/var/lib/backdrill` (evidence) and
+`/var/lib/node_exporter/textfile_collector` (metrics); restores land in its
+private `/tmp` unless `scratch_dir` is set. If you change `evidence.dir`,
+`metrics_dir` or `scratch_dir`, add the paths with
+`sudo systemctl edit backdrill.service`:
+
+```ini
+[Service]
+ReadWritePaths=/srv/backdrill-scratch
+```
+
+## 7. Alerting
+
+**Exit code.** `backdrill status` verifies the signed evidence and exits 1
+when any asset is not compliant (no passing drill within `test_interval`,
+RPO missed, broken chain). The optional hourly `backdrill-status.timer` runs
+it, so a unit failure is your alert:
+
+```bash
+sudo systemctl enable --now backdrill-status.timer
+```
+
+Route failures to your pager with a drop-in
+(`sudo systemctl edit backdrill-status.service`, and the same for
+`backdrill.service` to hear about each failed drill), where
+`notify@.service` is your own unit that sends mail, a Slack webhook or a
+PagerDuty event:
+
+```ini
+[Unit]
+OnFailure=notify@%n.service
+```
+
+Check by hand at any time:
+
+```bash
+sudo backdrill status -c /etc/backdrill/backdrill.toml
+```
+
+**Prometheus.** With `metrics_dir` pointing at node_exporter's textfile
+collector, every run updates per-asset metrics. Suggested rules:
+
+```yaml
+groups:
+  - name: backdrill
+    rules:
+      - alert: BackdrillDrillFailed
+        expr: backdrill_last_run_success == 0
+      - alert: BackdrillEvidenceInvalid
+        expr: backdrill_ledger_valid == 0
+      - alert: BackdrillNoRecentPass
+        expr: time() - backdrill_last_success_timestamp_seconds > 7 * 86400  # your test_interval
+```
+
+Also alert if the metrics go stale (the timer stopped running), e.g.
+`absent(backdrill_last_run_success)` or node_exporter's
+`node_textfile_mtime_seconds`.
+
+## Kubernetes
+
+Manifests are in [`deploy/kubernetes/`](../deploy/kubernetes): namespace,
+Secrets, ConfigMap (the policy), a PVC for the evidence ledger, and a daily
+CronJob (`concurrencyPolicy: Forbid`; backdrill also refuses overlapping
+runs per asset).
+
+Build and push the image (release builds publish binaries only); add
+`--build-arg WITH_POSTGRES=true --build-arg PG_MAJOR=17` for `postgres`
+checks:
+
+```bash
+docker build -f deploy/container/Dockerfile -t ghcr.io/OWNER/backdrill:TAG .
+```
+
+```bash
+docker push ghcr.io/OWNER/backdrill:TAG
+```
+
+Replace `ghcr.io/OWNER/backdrill:TAG` in the CronJob, edit the policy in
+`configmap.yaml`, then create the secrets from files rather than committing
+them:
+
+```bash
+backdrill keygen --out runner.key
+```
+
+```bash
+kubectl apply -f deploy/kubernetes/namespace.yaml
+```
+
+```bash
+kubectl -n backdrill create secret generic backdrill-signing-key --from-file=runner.key --from-file=runner.pub
+```
+
+```bash
+kubectl -n backdrill create secret generic backdrill-env --from-literal=RESTIC_PASSWORD='...' --from-literal=AWS_ACCESS_KEY_ID='...' --from-literal=AWS_SECRET_ACCESS_KEY='...'
+```
+
+```bash
+kubectl apply -f deploy/kubernetes/configmap.yaml -f deploy/kubernetes/pvc.yaml -f deploy/kubernetes/cronjob.yaml
+```
+
+Trigger a first drill and read its log:
+
+```bash
+kubectl -n backdrill create job --from=cronjob/backdrill backdrill-first
+```
+
+```bash
+kubectl -n backdrill logs -f job/backdrill-first
+```
+
+Security context:
+
+- `cronjob.yaml` runs as uid 10001 with a read-only root filesystem, all
+  capabilities dropped and no privilege escalation (Pod Security
+  "restricted"). An init container copies the signing key to a 0400 file
+  owned by that uid, because `fsGroup` makes Secret files group-readable and
+  backdrill refuses a group-readable key.
+- `cronjob-postgres.yaml` (use instead, not in addition) is for `postgres`
+  checks: the throwaway cluster runs as the unprivileged `run_as` user via
+  `runuser`, so backdrill must run as root. It keeps the read-only root
+  filesystem and a small capability set, and needs Pod Security "baseline"
+  on the namespace.
+- Restores land in an `emptyDir` with a `sizeLimit`; size it for your largest
+  restore (exceeding it evicts the pod, which fails the Job).
+
+Alert on Job outcomes with kube-state-metrics, for example
+`kube_job_status_failed{namespace="backdrill"} > 0` and
+`time() - kube_cronjob_status_last_successful_time{cronjob="backdrill"} > 7 * 86400`.

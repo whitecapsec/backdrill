@@ -1,0 +1,93 @@
+# Alternative to cronjob.yaml (apply one, not both) for policies with
+# `type = "postgres"` checks. The check starts a throwaway Postgres cluster
+# as the policy's unprivileged `run_as` user (backdrill-pg in the image) via
+# runuser, so backdrill itself must run as root. Root here is still boxed
+# in: read-only root filesystem, a small capability set, no privilege
+# escalation through setuid binaries, no service account token. Needs Pod
+# Security "baseline" on the namespace, and an image built with
+#   --build-arg WITH_POSTGRES=true --build-arg PG_MAJOR=<your major version>
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backdrill
+  namespace: backdrill
+spec:
+  schedule: "17 4 * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid   # backdrill also refuses overlapping runs per asset
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 21600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: backdrill
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          # No fsGroup: it would make the Secret files 0440 and backdrill
+          # refuses a group-readable signing key. Root owns everything here.
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backdrill
+              image: ghcr.io/OWNER/backdrill:TAG-postgres
+              args: ["run", "-c", "/etc/backdrill/backdrill.toml"]
+              envFrom:
+                - secretRef:
+                    name: backdrill-env
+              env:
+                - { name: HOME, value: /tmp }
+                - { name: TMPDIR, value: /tmp }
+              securityContext:
+                # Blocks setuid escalation only; runuser run by root still
+                # drops to run_as. On SELinux-enforcing nodes, test first.
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+                  # restic restores ownership/modes as root; runuser switches
+                  # user; KILL lets timeouts kill the run_as process group.
+                  add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID", "KILL", "AUDIT_WRITE"]
+              resources:
+                requests: { cpu: 500m, memory: 512Mi }
+                limits: { memory: 4Gi }
+              volumeMounts:
+                - { name: policy, mountPath: /etc/backdrill/backdrill.toml, subPath: backdrill.toml, readOnly: true }
+                - { name: signing-key, mountPath: /etc/backdrill/keys, readOnly: true }
+                - { name: evidence, mountPath: /var/lib/backdrill }
+                - { name: scratch, mountPath: /scratch }
+                - { name: tmp, mountPath: /tmp }
+                # Postgres shared memory; the container default (64Mi) is small.
+                - { name: shm, mountPath: /dev/shm }
+          volumes:
+            - name: policy
+              configMap:
+                name: backdrill-policy
+            - name: signing-key
+              secret:
+                secretName: backdrill-signing-key
+                defaultMode: 0400
+            - name: evidence
+              persistentVolumeClaim:
+                claimName: backdrill-evidence
+            # Restore + throwaway Postgres cluster. Must be traversable by
+            # run_as (emptyDir is 0777, fine). Size for restore + loaded DB.
+            - name: scratch
+              emptyDir:
+                sizeLimit: 50Gi
+            - name: tmp
+              emptyDir:
+                sizeLimit: 256Mi
+            - name: shm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 512Mi

@@ -18,8 +18,12 @@ use crate::policy::{Asset, Pick, Policy};
 /// Ledger verification outcome for one asset, as fed to the report.
 pub struct AssetLedger {
     pub asset: String,
-    /// `Ok(entries)` when every signature and chain link verified.
+    /// `Ok(entries)` when every signature and chain link verified (and,
+    /// with anchors, matched them).
     pub entries: Result<Vec<Entry>>,
+    /// Highest anchored sequence when the ledger was checked against an
+    /// anchor store; `None` when no anchor store was checked.
+    pub anchored: Option<u64>,
 }
 
 /// `writeln!` into a `String` cannot fail; this drops the `fmt::Result`.
@@ -258,6 +262,7 @@ struct AssetView<'a> {
     asset: &'a Asset,
     /// Verified entries (oldest first), or the verification error.
     ledger: std::result::Result<&'a [Entry], String>,
+    anchored: Option<u64>,
     /// Entries that finished inside the reporting window.
     window: Vec<&'a Entry>,
     now: DateTime<Utc>,
@@ -265,6 +270,7 @@ struct AssetView<'a> {
 
 impl<'a> AssetView<'a> {
     fn new(asset: &'a Asset, ledger: Option<&'a AssetLedger>, since: DateTime<Utc>, now: DateTime<Utc>) -> Self {
+        let anchored = ledger.and_then(|l| l.anchored);
         let ledger = match ledger {
             None => Err("no ledger verification result was supplied for this asset".to_string()),
             Some(l) => l.entries.as_ref().map(|v| v.as_slice()).map_err(|e| format!("{e:#}")),
@@ -279,7 +285,7 @@ impl<'a> AssetView<'a> {
                 .collect(),
             Err(_) => vec![],
         };
-        Self { asset, ledger, window, now }
+        Self { asset, ledger, anchored, window, now }
     }
 
     /// Trusted entries; empty when the ledger is broken.
@@ -386,7 +392,11 @@ impl<'a> AssetView<'a> {
 
     fn ledger_cell(&self) -> String {
         match &self.ledger {
-            Ok(es) => format!("OK ({} runs)", es.len()),
+            Ok(es) => match self.anchored {
+                Some(0) => format!("OK ({} runs; no anchors found)", es.len()),
+                Some(n) => format!("OK ({} runs; anchored through #{n})", es.len()),
+                None => format!("OK ({} runs; not anchored)", es.len()),
+            },
             Err(e) => format!("**BROKEN**: {}", cell(first_line(e))),
         }
     }
@@ -456,8 +466,10 @@ deleting, editing or reordering a past run (for example to hide a failure) break
 chain link was verified against the trusted public key(s) before this report was written; an asset whose ledger \
 failed verification is reported as broken and none of its runs are counted. Limits: a valid signature proves only \
 that the holder of the signing key made the statement, so the key should be kept off the backup host. Removing the \
-newest runs (truncation) does not break the chain and is only detectable if the chain head was anchored externally \
-(metrics, a ticket, a transparency log); compare the head digests below with the anchored copies.",
+newest runs (truncation), or rebuilding a chain with a stolen key, does not break the chain; it is detectable only \
+for assets whose ledger was checked against an anchor store (write-once storage holding every published chain \
+head), shown as \"anchored\" in the Ledger integrity column. For other assets, compare the head digests below \
+with any copies kept elsewhere.",
         attest::PREDICATE_TYPE
     );
     w!(out);
@@ -659,7 +671,8 @@ counted in this report and the asset is reported as non-compliant. Verification 
                 out,
                 "- **Backend (latest run):** {} {} at {}; runner {} {} on {}",
                 inline(&p.backend.kind),
-                inline(&p.backend.version),
+                // restic's version string already starts with "restic".
+                inline(p.backend.version.strip_prefix(p.backend.kind.as_str()).unwrap_or(&p.backend.version).trim()),
                 code(&p.backend.location),
                 inline(&p.runner.tool),
                 inline(&p.runner.version),
@@ -884,15 +897,33 @@ repository = "/r2"
     }
 
     #[test]
+    fn anchored_ledgers_are_labelled() {
+        let md = render(vec![
+            AssetLedger { asset: "db".into(), entries: Ok(ledger("db", &[(Verdict::Pass, 1)])), anchored: Some(1) },
+            AssetLedger {
+                asset: "files".into(),
+                entries: Ok(ledger("files", &[(Verdict::Pass, 1)])),
+                anchored: Some(0),
+            },
+        ]);
+        assert!(summary_row(&md, "db").contains("anchored through #1"));
+        assert!(summary_row(&md, "files").contains("no anchors found"));
+    }
+
+    #[test]
     fn compliant_with_recent_pass() {
         let md = render(vec![
-            AssetLedger { asset: "db".into(), entries: Ok(ledger("db", &[(Verdict::Fail, 10), (Verdict::Pass, 2)])) },
-            AssetLedger { asset: "files".into(), entries: Ok(ledger("files", &[(Verdict::Pass, 1)])) },
+            AssetLedger {
+                asset: "db".into(),
+                entries: Ok(ledger("db", &[(Verdict::Fail, 10), (Verdict::Pass, 2)])),
+                anchored: None,
+            },
+            AssetLedger { asset: "files".into(), entries: Ok(ledger("files", &[(Verdict::Pass, 1)])), anchored: None },
         ]);
         let row = summary_row(&md, "db");
         assert!(row.contains("| yes |"), "{row}");
         assert!(row.contains("1/2 (50%)"), "{row}");
-        assert!(row.contains("OK (2 runs)"), "{row}");
+        assert!(row.contains("OK (2 runs; not anchored)"), "{row}");
         assert!(md.contains("2 of 2 asset(s) compliant"), "{md}");
         assert!(md.contains(&format!("`sha256:{:064x}`", 2)), "head digest printed");
         assert!(md.contains(&format!("backdrill {}", env!("CARGO_PKG_VERSION"))));
@@ -901,8 +932,12 @@ repository = "/r2"
     #[test]
     fn not_compliant_when_latest_failed_or_stale() {
         let md = render(vec![
-            AssetLedger { asset: "db".into(), entries: Ok(ledger("db", &[(Verdict::Pass, 2), (Verdict::Fail, 1)])) },
-            AssetLedger { asset: "files".into(), entries: Ok(ledger("files", &[(Verdict::Pass, 20)])) },
+            AssetLedger {
+                asset: "db".into(),
+                entries: Ok(ledger("db", &[(Verdict::Pass, 2), (Verdict::Fail, 1)])),
+                anchored: None,
+            },
+            AssetLedger { asset: "files".into(), entries: Ok(ledger("files", &[(Verdict::Pass, 20)])), anchored: None },
         ]);
         assert!(summary_row(&md, "db").contains("**NO**: latest drill (#2) failed"), "{md}");
         assert!(summary_row(&md, "files").contains("**NO**: no passing drill within test interval 7d"), "{md}");
@@ -915,8 +950,9 @@ repository = "/r2"
             AssetLedger {
                 asset: "db".into(),
                 entries: Err(anyhow::anyhow!("/e/db/00000002.dsse.json: chain broken (sequence 3)\nsecond line")),
+                anchored: None,
             },
-            AssetLedger { asset: "files".into(), entries: Ok(vec![]) },
+            AssetLedger { asset: "files".into(), entries: Ok(vec![]), anchored: None },
         ]);
         let row = summary_row(&md, "db");
         assert!(row.contains("**BROKEN**: /e/db/00000002.dsse.json: chain broken (sequence 3) |"), "{row}");
@@ -936,8 +972,8 @@ repository = "/r2"
     #[test]
     fn control_mapping_lines() {
         let md = render(vec![
-            AssetLedger { asset: "db".into(), entries: Ok(ledger("db", &[(Verdict::Pass, 100)])) },
-            AssetLedger { asset: "files".into(), entries: Ok(ledger("files", &[(Verdict::Pass, 5)])) },
+            AssetLedger { asset: "db".into(), entries: Ok(ledger("db", &[(Verdict::Pass, 100)])), anchored: None },
+            AssetLedger { asset: "files".into(), entries: Ok(ledger("files", &[(Verdict::Pass, 5)])), anchored: None },
         ]);
         assert!(md.contains(
             "- **`CIS:11.5`** CIS Controls v8 11.5 (Test Data Recovery): Test backup recovery quarterly or more often \
@@ -974,7 +1010,7 @@ for a sampling of in-scope assets (IG2/IG3)."
         let bad = CheckResult { kind: "cmd|x\ny".into(), passed: false, detail: "d".into(), duration_ms: 1 };
         es[0].statement.predicate.drills.push(drill(Scope::Full, 1000, vec![bad], at));
         es[0].statement.predicate.failures.push("check `cmd` | exit 1\n```\nboom".into());
-        let md = render(vec![AssetLedger { asset: "db".into(), entries: Ok(es) }]);
+        let md = render(vec![AssetLedger { asset: "db".into(), entries: Ok(es), anchored: None }]);
         assert!(summary_row(&md, "db").contains("| team\\|a |"), "owner escaped");
         let run = md.lines().find(|l| l.starts_with("| 1 |")).unwrap();
         assert!(run.ends_with("| cmd\\|x<br>y |"), "{run}");
@@ -990,7 +1026,7 @@ for a sampling of in-scope assets (IG2/IG3)."
         es[0].statement.predicate.drills.push(drill(Scope::Full, 40 * 60_000, vec![], at));
         let at = es[1].statement.predicate.started_at;
         es[1].statement.predicate.drills.push(drill(Scope::Partial, 5_000, vec![], at));
-        let md = render(vec![AssetLedger { asset: "db".into(), entries: Ok(es) }]);
+        let md = render(vec![AssetLedger { asset: "db".into(), entries: Ok(es), anchored: None }]);
         assert!(summary_row(&md, "db").contains("40m vs RTO 30m: **MISSED**"), "{md}");
         assert!(md.contains("1 drill(s) in this window were partial"), "{md}");
         assert!(md.contains("do not demonstrate the RTO"));
@@ -999,7 +1035,7 @@ for a sampling of in-scope assets (IG2/IG3)."
         let mut es = ledger("db", &[(Verdict::Pass, 1)]);
         let at = es[0].statement.predicate.started_at;
         es[0].statement.predicate.drills.push(drill(Scope::Partial, 5_000, vec![], at));
-        let md = render(vec![AssetLedger { asset: "db".into(), entries: Ok(es) }]);
+        let md = render(vec![AssetLedger { asset: "db".into(), entries: Ok(es), anchored: None }]);
         assert!(summary_row(&md, "db").contains("no full restore in window"), "{md}");
     }
 
@@ -1008,6 +1044,7 @@ for a sampling of in-scope assets (IG2/IG3)."
         let md = render(vec![AssetLedger {
             asset: "db".into(),
             entries: Ok(ledger("db", &[(Verdict::Fail, 60), (Verdict::Pass, 1)])),
+            anchored: None,
         }]);
         assert!(summary_row(&md, "db").contains("| 1 | 1/1 (100%) |"), "{md}");
         assert!(md.contains("1 other run(s) fall outside the window"));

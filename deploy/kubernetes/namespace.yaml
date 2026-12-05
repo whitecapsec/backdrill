@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: backdrill
+  labels:
+    # cronjob.yaml meets "restricted". cronjob-postgres.yaml runs as root and
+    # needs "baseline" (or "privileged" if your policy forbids root).
+    pod-security.kubernetes.io/enforce: restricted

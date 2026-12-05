@@ -1,0 +1,63 @@
+# The policy. Same format as examples/policy.toml (`backdrill init`); paths
+# below match the volume mounts in cronjob.yaml / cronjob-postgres.yaml.
+# Check it locally before applying:  backdrill validate -c backdrill.toml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backdrill-policy
+  namespace: backdrill
+data:
+  backdrill.toml: |
+    [evidence]
+    dir = "/var/lib/backdrill/evidence"          # PVC backdrill-evidence
+    signing_key = "/etc/backdrill/keys/runner.key"
+    scratch_dir = "/scratch"                      # emptyDir with a sizeLimit
+    # No node_exporter textfile collector in a pod: alert on Job status
+    # (kube-state-metrics) instead, see docs/install.md.
+    # metrics_dir = "/metrics"
+
+    [[asset]]
+    name = "orders-db"
+    owner = "payments-sre"
+    controls = ["ISO27001:A.8.13", "CIS:11.5", "DORA:Art.12", "NIST:CP-9(1)"]
+
+    [asset.slo]
+    rpo = "26h"
+    rto = "30m"
+    test_interval = "7d"
+
+    [asset.source]
+    type = "restic"
+    repository = "s3:s3.amazonaws.com/acme-backups/orders"
+    password_env = "RESTIC_PASSWORD"              # from Secret backdrill-env
+    host = "db-1"
+    tags = ["postgres"]
+
+    [asset.drill]
+    pick = ["latest", "random"]
+
+    [[asset.check]]
+    type = "canary"
+    path = "/var/backups/orders/.canary"
+    max_lag = "2h"
+
+    [[asset.check]]
+    type = "size"
+    min_files = 2
+    min_bytes = 1_000_000
+
+    [[asset.check]]
+    type = "entropy"
+    max_ratio = 0.2
+
+    # Only with cronjob-postgres.yaml and an image built with
+    # --build-arg WITH_POSTGRES=true (PG_MAJOR selects the version).
+    # [[asset.check]]
+    # type = "postgres"
+    # dump = "/var/backups/orders/orders.dump"
+    # bin_dir = "/usr/lib/postgresql/17/bin"
+    # run_as = "backdrill-pg"
+    # timeout = "20m"
+    # queries = [
+    #   { sql = "select count(*) from orders", expect = ">= 1000" },
+    # ]

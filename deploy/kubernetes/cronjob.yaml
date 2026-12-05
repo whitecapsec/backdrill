@@ -1,0 +1,108 @@
+# Daily restore drill, non-root, read-only root filesystem (Pod Security
+# "restricted"). Use this unless your policy has `type = "postgres"` checks;
+# for those use cronjob-postgres.yaml instead (needs root + runuser).
+#
+#   kubectl apply -f namespace.yaml -f secret.yaml -f configmap.yaml -f pvc.yaml -f cronjob.yaml
+#   kubectl -n backdrill create job --from=cronjob/backdrill backdrill-manual-1
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backdrill
+  namespace: backdrill
+spec:
+  schedule: "17 4 * * *"
+  timeZone: "Etc/UTC"
+  # Never start a drill while the previous one runs. backdrill also refuses
+  # overlapping runs of the same asset (per-asset ledger lock), but Forbid
+  # avoids the noise of a run that fails on the lock.
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      # A failed drill is already recorded as signed evidence; retrying it
+      # straight away would only add noise. Alert instead.
+      backoffLimit: 0
+      activeDeadlineSeconds: 21600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: backdrill
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            # Makes the PVC writable for uid 10001. It also makes Secret files
+            # group-readable (0440) whatever defaultMode says, and backdrill
+            # refuses a group-readable signing key, hence the init container
+            # below that copies the key to a 0400 file owned by 10001.
+            fsGroup: 10001
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+            - name: signing-key
+              image: ghcr.io/OWNER/backdrill:TAG
+              command: ["/bin/sh", "-c"]
+              args:
+                - install -m 0400 /secret/runner.key /etc/backdrill/keys/runner.key &&
+                  install -m 0444 /secret/runner.pub /etc/backdrill/keys/runner.pub
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - { name: signing-key-secret, mountPath: /secret, readOnly: true }
+                - { name: keys, mountPath: /etc/backdrill/keys }
+          containers:
+            - name: backdrill
+              image: ghcr.io/OWNER/backdrill:TAG
+              args: ["run", "-c", "/etc/backdrill/backdrill.toml"]
+              envFrom:
+                - secretRef:
+                    name: backdrill-env
+              env:
+                - { name: HOME, value: /tmp }
+                - { name: TMPDIR, value: /tmp }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests: { cpu: 250m, memory: 256Mi }
+                limits: { memory: 2Gi }
+              volumeMounts:
+                - { name: policy, mountPath: /etc/backdrill/backdrill.toml, subPath: backdrill.toml, readOnly: true }
+                - { name: keys, mountPath: /etc/backdrill/keys, readOnly: true }
+                - { name: evidence, mountPath: /var/lib/backdrill }
+                - { name: scratch, mountPath: /scratch }
+                - { name: tmp, mountPath: /tmp }
+          volumes:
+            - name: policy
+              configMap:
+                name: backdrill-policy
+            - name: signing-key-secret
+              secret:
+                secretName: backdrill-signing-key
+                defaultMode: 0400
+            - name: keys
+              emptyDir:
+                medium: Memory
+                sizeLimit: 1Mi
+            - name: evidence
+              persistentVolumeClaim:
+                claimName: backdrill-evidence
+            # Restores land here; size it for the largest restore you drill.
+            # Exceeding sizeLimit evicts the pod (the Job fails, alert fires).
+            - name: scratch
+              emptyDir:
+                sizeLimit: 20Gi
+            - name: tmp
+              emptyDir:
+                sizeLimit: 256Mi

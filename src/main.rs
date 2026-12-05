@@ -253,15 +253,16 @@ fn real_main() -> Result<ExitCode> {
             let ledgers: Vec<report::AssetLedger> = policy
                 .assets
                 .iter()
-                .map(|a| report::AssetLedger {
-                    asset: a.name.clone(),
+                .map(|a| {
                     // Anchored ledgers must also match their anchors to count.
-                    entries: l.verify(&a.name, &keys).and_then(|e| {
+                    let mut anchored = None;
+                    let entries = l.verify(&a.name, &keys).and_then(|e| {
                         if let Some(dir) = policy.evidence.anchor.as_ref().and_then(|x| x.dir.as_ref()) {
-                            backdrill::anchor::check(&e, &backdrill::anchor::load(dir, &a.name)?)?;
+                            anchored = Some(backdrill::anchor::check(&e, &backdrill::anchor::load(dir, &a.name)?)?);
                         }
                         Ok(e)
-                    }),
+                    });
+                    report::AssetLedger { asset: a.name.clone(), entries, anchored }
                 })
                 .collect();
             let now = chrono::Utc::now();
