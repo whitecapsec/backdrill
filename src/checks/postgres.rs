@@ -51,6 +51,7 @@ pub fn run(pg: &PostgresCheck, ctx: &Ctx) -> Result<String> {
     if !is_root()? {
         bail!("run_as = {user:?} needs backdrill to run as root (it uses runuser)");
     }
+    check_account(&user)?;
     let src = ctx.resolve_file(&pg.dump).with_context(|| format!("dump {}", pg.dump))?;
     let timeout = pg.timeout.unwrap_or(DEFAULT_TIMEOUT);
 
@@ -432,6 +433,30 @@ fn runuser() -> &'static str {
 }
 
 /// Postgres checks the effective uid, so we do too.
+/// Refuse accounts whose compromise would be worse than the drill itself.
+/// The dump's SQL can run OS commands as this user, so uid 0 (root) or
+/// primary gid 0 (root-group files) would hand untrusted backup contents
+/// the host. Whether the account is otherwise dedicated cannot be checked
+/// here; the policy docs and error messages ask for one.
+fn check_account(user: &str) -> Result<()> {
+    let id = |flag: &str| -> Result<u32> {
+        let mut c = Command::new("id");
+        clean_env(&mut c, None);
+        c.args([flag, "--", user]);
+        let out = exec::run_ok(&mut c, Some(Duration::from_secs(10)))
+            .with_context(|| format!("run_as user {user:?} does not exist"))?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().context("parsing `id` output")
+    };
+    let (uid, gid) = (id("-u")?, id("-g")?);
+    if uid == 0 || gid == 0 {
+        bail!(
+            "run_as = {user:?} has uid {uid} / primary gid {gid}: a restored dump can run OS commands as \
+             this account, so it must be a dedicated unprivileged user (uid and primary gid not 0)"
+        );
+    }
+    Ok(())
+}
+
 fn is_root() -> Result<bool> {
     if let Ok(s) = fs::read_to_string("/proc/self/status") {
         // `Uid:\treal\teffective\tsaved\tfs`
@@ -673,6 +698,19 @@ mod tests {
             let e = format!("{:#}", run(&pg, &ctx).unwrap_err());
             assert!(!e.contains("root:"), "{e}");
             assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2, "nothing staged");
+        }
+    }
+
+    #[test]
+    fn run_as_root_is_refused() {
+        if !is_root().unwrap_or(false) {
+            return;
+        }
+        let e = check_account("root").unwrap_err();
+        assert!(format!("{e:#}").contains("uid 0"), "{e:#}");
+        assert!(check_account("no-such-user-backdrill").is_err());
+        if Command::new("id").arg("postgres").output().map(|o| o.status.success()).unwrap_or(false) {
+            check_account("postgres").unwrap();
         }
     }
 }

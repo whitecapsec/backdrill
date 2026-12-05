@@ -50,16 +50,28 @@ pub fn from_source(src: &Source) -> Box<dyn Backend> {
     }
 }
 
-/// Strip `user:pass@` from URL-like repository strings.
+/// Make a repository location safe to log and sign: drop `user:pass@`
+/// userinfo, and drop any query string or fragment entirely, since those
+/// commonly carry tokens or signed-URL credentials (`?token=…`, `?sig=…`).
+/// Dropping them all is deliberate: guessing which parameters are secret
+/// would miss some.
 pub fn redact_location(s: &str) -> String {
-    if let Some(scheme_end) = s.find("://") {
-        let rest = &s[scheme_end + 3..];
+    let (base, had_extra) = match s.find(['?', '#']) {
+        Some(i) => (&s[..i], true),
+        None => (s, false),
+    };
+    let mut out = base.to_string();
+    if let Some(scheme_end) = base.find("://") {
+        let rest = &base[scheme_end + 3..];
         let host_end = rest.find('/').unwrap_or(rest.len());
         if let Some(at) = rest[..host_end].rfind('@') {
-            return format!("{}://***@{}", &s[..scheme_end], &rest[at + 1..]);
+            out = format!("{}://***@{}", &base[..scheme_end], &rest[at + 1..]);
         }
     }
-    s.to_string()
+    if had_extra {
+        out.push_str("?***");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -71,5 +83,8 @@ mod tests {
         assert_eq!(redact_location("rest:https://u:p@host:8000/repo"), "rest:https://***@host:8000/repo");
         assert_eq!(redact_location("s3:s3.amazonaws.com/bucket"), "s3:s3.amazonaws.com/bucket");
         assert_eq!(redact_location("/srv/restic"), "/srv/restic");
+        assert_eq!(redact_location("rest:https://host/repo?token=s3cr3t&x=1"), "rest:https://host/repo?***");
+        assert_eq!(redact_location("rest:https://u:p@host/r#frag-secret"), "rest:https://***@host/r?***");
+        assert_eq!(redact_location("rest:https://host?sig=abc@def/r"), "rest:https://host?***");
     }
 }

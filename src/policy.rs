@@ -289,6 +289,13 @@ impl Policy {
                 for p in paths {
                     snapshot_rel(p).with_context(|| format!("asset {}: check {}", a.name, c.kind()))?;
                 }
+                if let Check::Postgres(pg) = c {
+                    if let Some(u) = &pg.run_as {
+                        if u.is_empty() || u == "root" || u.starts_with('-') {
+                            bail!("asset {}: postgres run_as {u:?} must be a dedicated unprivileged user", a.name);
+                        }
+                    }
+                }
                 if let Check::Sha256 { digest, .. } = c {
                     if digest.len() != 64 || hex::decode(digest).is_err() {
                         bail!("asset {}: sha256 digest must be 64 hex chars", a.name);
