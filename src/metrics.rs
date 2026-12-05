@@ -13,6 +13,8 @@ pub struct Snapshot<'a> {
     pub statement: &'a DrillStatement,
     pub last_success: Option<i64>,
     pub ledger_valid: bool,
+    /// `None` when no anchor is configured.
+    pub anchored: Option<bool>,
 }
 
 pub fn render(s: &Snapshot) -> String {
@@ -37,6 +39,9 @@ pub fn render(s: &Snapshot) -> String {
         "1 if every signature and chain link in the evidence ledger verifies.",
         u8::from(s.ledger_valid).to_string(),
     );
+    if let Some(a) = s.anchored {
+        g("anchor_success", "1 if the newest ledger head was published to the anchor store.", u8::from(a).to_string());
+    }
     g("chain_sequence", "Sequence number of the newest ledger entry.", p.chain.sequence.to_string());
     if let Some(a) = p.rpo.age_seconds {
         g("snapshot_age_seconds", "Age of the newest snapshot at drill time.", a.to_string());
@@ -88,9 +93,10 @@ mod tests {
     #[test]
     fn renders_gauges() {
         let st = statement("db", Chain { sequence: 3, previous: None }, Verdict::Pass, chrono::Utc::now());
-        let out = render(&Snapshot { statement: &st, last_success: Some(5), ledger_valid: true });
+        let out = render(&Snapshot { statement: &st, last_success: Some(5), ledger_valid: true, anchored: Some(true) });
         assert!(out.contains("backdrill_last_run_success{asset=\"db\"} 1"));
         assert!(out.contains("backdrill_chain_sequence{asset=\"db\"} 3"));
+        assert!(out.contains("backdrill_anchor_success{asset=\"db\"} 1"));
         assert!(out.contains("backdrill_last_success_timestamp_seconds{asset=\"db\"} 5"));
     }
 }

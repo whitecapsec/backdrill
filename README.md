@@ -72,10 +72,18 @@ backdrill status -c /etc/backdrill/backdrill.toml   # exit 1 = not compliant
 backdrill report -c /etc/backdrill/backdrill.toml --since 90d -o recovery-evidence.md
 ```
 
-Auditors verify independently with only the public key:
+Before the first drill, check the setup (keys, directories, repository
+access, read-only credentials, scratch space, Postgres prerequisites):
 
 ```bash
-backdrill verify --pubkey runner.pub --ledger /var/lib/backdrill/evidence
+backdrill doctor -c /etc/backdrill/backdrill.toml
+```
+
+Auditors verify independently with only the public key and a copy of the
+anchor store:
+
+```bash
+backdrill verify --pubkey runner.pub --ledger /var/lib/backdrill/evidence --anchors ./anchors
 ```
 
 Exit codes: `0` all good; `1` a drill failed, an asset is not compliant, or
@@ -114,9 +122,11 @@ fails fast while the first holds the asset's ledger lock.
   backed up). `command` checks get a minimal environment (no secrets).
 - **Timeouts kill process groups**, including background processes a check
   leaves behind; a full restore is stopped at the RTO.
-- **Evidence** limits: a signature proves who said it, not that it is true;
-  dropping the newest runs is only detectable if you anchor the chain head
-  elsewhere. See the [format spec](docs/predicate-restore-drill-v1.md#chain-semantics-and-limits).
+- **Evidence** limits: a signature proves who said it, not that it is true.
+  The hash chain catches removed or edited past runs; deleting the *newest*
+  runs is caught only with `[evidence.anchor]`, which publishes every ledger
+  head to write-once storage (see below and the
+  [format spec](docs/predicate-restore-drill-v1.md#chain-semantics-and-limits)).
 
 ## Status
 

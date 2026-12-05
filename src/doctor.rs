@@ -75,6 +75,17 @@ pub fn run(policy_path: &Path) -> Vec<Finding> {
     if let Some(m) = &policy.evidence.metrics_dir {
         writable_dir(&mut out, "metrics dir", m);
     }
+    match &policy.evidence.anchor {
+        None => out.warn(
+            "global",
+            "no evidence.anchor: someone with access to this host could delete the newest runs undetected",
+        ),
+        Some(a) => match (&a.dir, &a.command) {
+            (Some(d), _) => writable_dir(&mut out, "anchor dir", d),
+            (_, Some(_)) => out.ok("global", "anchor command configured (exercised on the next run)"),
+            _ => {}
+        },
+    }
     let scratch = policy.evidence.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
     writable_dir(&mut out, "scratch dir", &scratch);
     let free = free_bytes(&scratch);

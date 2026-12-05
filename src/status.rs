@@ -38,10 +38,16 @@ pub fn evaluate(policy: &Policy, trusted: &[VerifyingKey], now: DateTime<Utc>) -
                 head: None,
                 reason: String::new(),
             };
-            let entries = match ledger.verify(&a.name, trusted) {
+            let verified = ledger.verify(&a.name, trusted).and_then(|e| {
+                if let Some(dir) = policy.evidence.anchor.as_ref().and_then(|x| x.dir.as_ref()) {
+                    crate::anchor::check(&e, &crate::anchor::load(dir, &a.name)?)?;
+                }
+                Ok(e)
+            });
+            let entries = match verified {
                 Ok(e) => e,
                 Err(e) => {
-                    s.reason = format!("evidence ledger does not verify: {e:#}");
+                    s.reason = format!("evidence does not verify: {e:#}");
                     return s;
                 }
             };
