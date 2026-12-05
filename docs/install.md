@@ -99,6 +99,35 @@ For `postgres` checks, create the dedicated unprivileged `run_as` user
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin backdrill-pg
 ```
 
+### Anchor store (strongly recommended)
+
+The evidence chain catches edited or removed *past* runs. To also catch
+someone deleting the *newest* runs (say, to hide last night's failure), give
+`[evidence.anchor]` storage this host cannot rewrite. For S3, create a bucket
+with Object Lock in compliance mode and a default retention, and give the
+drill host credentials that can only `s3:PutObject` into it (no delete, no
+retention changes). These are separate from the read-only repository
+credentials. Then set:
+
+```toml
+[evidence.anchor]
+command = "aws s3 cp \"$BACKDRILL_ANCHOR_FILE\" \"s3://acme-backdrill-anchors/$BACKDRILL_ASSET/$BACKDRILL_SEQUENCE.json\""
+```
+
+Auditors sync the bucket down and check the ledger against it:
+
+```bash
+aws s3 sync s3://acme-backdrill-anchors ./anchors
+```
+
+```bash
+backdrill verify --pubkey runner.pub --ledger /var/lib/backdrill/evidence --anchors ./anchors
+```
+
+With `dir = "/mnt/worm/backdrill-anchors"` (a write-once mount) instead of
+`command`, `backdrill status` and `backdrill report` check the anchors
+automatically.
+
 ## 5. Validate and pre-flight
 
 ```bash

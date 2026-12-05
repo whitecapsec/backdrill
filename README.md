@@ -35,6 +35,12 @@ recorded as **failed drills with evidence**, not swallowed.
 
 ## Quick start
 
+Prebuilt static Linux binaries, systemd units and Kubernetes manifests: see
+[docs/install.md](docs/install.md). To see what the evidence looks like, read
+the [demo audit pack](examples/demo/) built from real drills.
+
+From source:
+
 ```bash
 cargo install --path .
 ```
@@ -130,9 +136,11 @@ fails fast while the first holds the asset's ledger lock.
 
 ## Status
 
-v0.1: restic backend, local checks, local Postgres. Next: Kopia, Borg 2,
-pgBackRest backends; container/K8s sandboxes; Sigstore keyless signing and
-SCITT receipts.
+v0.2: restic backend; local checks and local Postgres; `doctor`
+pre-flight; anchoring to write-once storage; release binaries, systemd and
+Kubernetes packaging. Next, driven by the pilot: Kopia, Borg 2 and
+pgBackRest backends; container sandboxes; Sigstore keyless signing and
+transparency-log (Rekor/SCITT) anchors.
 
 ## Development
 
