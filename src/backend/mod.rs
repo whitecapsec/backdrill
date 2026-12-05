@@ -1,0 +1,128 @@
+//! Backup backends. Each one can list snapshots and restore one into a
+//! scratch directory. The engine is pluggable; drills, checks and evidence
+//! are backend-independent.
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::policy::Source;
+
+pub mod restic;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// Full content-addressed ID (restic: SHA-256 of the snapshot object).
+    pub id: String,
+    pub time: DateTime<Utc>,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RestoreStats {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+pub trait Backend {
+    /// Short engine name, e.g. `"restic"`.
+    fn kind(&self) -> &'static str;
+    /// Repository location with any credentials stripped; safe to log/sign.
+    fn location(&self) -> String;
+    /// Engine version string, recorded in evidence.
+    fn version(&self) -> Result<String>;
+    fn snapshots(&self) -> Result<Vec<Snapshot>>;
+    /// Restore one snapshot into `target`, giving up after `timeout`.
+    fn restore(&self, snap: &Snapshot, target: &Path, include: &[String], timeout: Duration) -> Result<RestoreStats>;
+}
+
+pub fn from_source(src: &Source) -> Box<dyn Backend> {
+    match src {
+        Source::Restic(r) => Box::new(restic::Restic::new(r.clone())),
+    }
+}
+
+/// Make a repository location safe to log and sign.
+///
+/// Remote locations keep only the backend prefix and host; userinfo, the
+/// path, query string and fragment are dropped, because any of them can
+/// carry a token (`user:pass@`, `/<token>/repo`, `?sig=…`). Guessing which
+/// part is secret would miss some. In their place goes a fingerprint,
+/// `sha256:<16 hex>` of the full original string, so an auditor who knows the
+/// real location can confirm it without the evidence revealing it. Local
+/// filesystem paths are kept as-is.
+pub fn redact_location(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let fingerprint = || format!("sha256:{}", &hex::encode(Sha256::digest(s.as_bytes()))[..16]);
+    let strip_user = |host: &str| host.rsplit_once('@').map_or(host, |(_, h)| h).to_string();
+
+    // `rest:https://u:p@host:8000/repo?x` -> `rest:https://host:8000/… sha256:…`
+    if let Some(i) = s.find("://") {
+        // Only a recognisable scheme may stand before `://` (`https`,
+        // `rest:https`, `s3:http`); anything else is a noncanonical form whose
+        // prefix could itself hold a secret, so record the fingerprint alone.
+        let scheme_ok =
+            |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+        if !s[..i].split(':').all(scheme_ok) || s[..i].split(':').count() > 2 {
+            return format!("redacted {}", fingerprint());
+        }
+        let rest = &s[i + 3..];
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        return format!("{}://{}/… {}", &s[..i], strip_user(&rest[..end]), fingerprint());
+    }
+    // restic backend syntax without a URL: `s3:host/bucket`, `sftp:user@host:/p`,
+    // `b2:bucket:path`, `rclone:remote:path`.
+    if let Some((prefix, rest)) = s.split_once(':') {
+        let is_backend = !prefix.is_empty()
+            && prefix.len() > 1 // not a Windows drive letter
+            && prefix.chars().all(|c| c.is_ascii_alphanumeric());
+        if is_backend {
+            let end = rest.find(['/', ':', '?', '#']).unwrap_or(rest.len());
+            return format!("{prefix}:{}/… {}", strip_user(&rest[..end]), fingerprint());
+        }
+    }
+    s.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_everything_but_backend_and_host() {
+        let r = redact_location("rest:https://u:p@host:8000/repo");
+        assert!(r.starts_with("rest:https://host:8000/… sha256:"), "{r}");
+        for secret in [
+            "rest:https://host/repo?token=s3cr3t",
+            "rest:https://host/r#s3cr3t",
+            "rest:https://host/s3cr3t@repo",
+            "rest:https://host/s3cr3t/repo",
+            "rest:https://host?sig=s3cr3t@def/r",
+            "s3:s3.amazonaws.com/bucket/s3cr3t",
+            "sftp:s3cr3t@backup-host:/srv/restic",
+            "rclone:remote:s3cr3t/path",
+            "weird:s3cr3t@x://host/r",
+            "s3cr3t token://host/r",
+        ] {
+            let r = redact_location(secret);
+            assert!(!r.contains("s3cr3t"), "{secret} -> {r}");
+            assert!(r.contains(" sha256:"), "{secret} -> {r}");
+        }
+        assert_eq!(redact_location("s3:s3.amazonaws.com/b").split(' ').next(), Some("s3:s3.amazonaws.com/…"));
+        // Same input, same fingerprint; different input, different one.
+        assert_eq!(redact_location("s3:h/a"), redact_location("s3:h/a"));
+        assert_ne!(redact_location("s3:h/a"), redact_location("s3:h/b"));
+        assert!(redact_location("weird:s3cr3t@x://host/r").starts_with("redacted sha256:"));
+        assert!(redact_location("s3:https://minio:9000/b").starts_with("s3:https://minio:9000/… "));
+        assert_eq!(redact_location("/srv/restic"), "/srv/restic");
+        assert_eq!(redact_location("C:/restic"), "C:/restic");
+    }
+}

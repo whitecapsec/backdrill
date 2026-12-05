@@ -1,0 +1,276 @@
+//! End-to-end: real restic repo, real backups, the real CLI.
+//! Skips (passes trivially) when `restic` is not installed.
+
+use std::path::Path;
+use std::process::Command;
+
+use assert_cmd::Command as Cli;
+use predicates::str::contains;
+use rand::RngCore;
+
+const PW: &str = "correct horse battery staple";
+
+fn have_restic() -> bool {
+    Command::new("restic").arg("version").output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+fn restic(repo: &Path, args: &[&str]) {
+    let out =
+        Command::new("restic").env("RESTIC_REPOSITORY", repo).env("RESTIC_PASSWORD", PW).args(args).output().unwrap();
+    assert!(out.status.success(), "restic {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn ledger_entries(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().ends_with(".dsse.json"))
+        .collect()
+}
+
+fn bd() -> Cli {
+    let mut c = Cli::cargo_bin("backdrill").unwrap();
+    c.env("E2E_RESTIC_PASSWORD", PW);
+    c
+}
+
+fn write_policy(dir: &Path, repo: &Path, data: &Path) -> std::path::PathBuf {
+    let canary = data.join(".canary");
+    let readme = data.join("README.txt");
+    let policy = format!(
+        r#"
+[evidence]
+dir = "{ev}"
+signing_key = "{key}"
+metrics_dir = "{metrics}"
+scratch_dir = "{scratch}"
+
+[[asset]]
+name = "files"
+controls = ["CIS:11.5", "ISO27001:A.8.13"]
+[asset.slo]
+rpo = "1h"
+rto = "5m"
+test_interval = "7d"
+[asset.source]
+type = "restic"
+repository = "{repo}"
+password_env = "E2E_RESTIC_PASSWORD"
+[asset.drill]
+pick = ["latest", "random"]
+
+[[asset.check]]
+type = "canary"
+path = "{canary}"
+max_lag = "10m"
+[[asset.check]]
+type = "exists"
+path = "{readme}"
+[[asset.check]]
+type = "size"
+min_files = 5
+[[asset.check]]
+type = "entropy"
+max_ratio = 0.2
+[[asset.check]]
+type = "command"
+run = "grep -q hello \"$BACKDRILL_RESTORE_DIR{readme}\""
+"#,
+        ev = dir.join("evidence").display(),
+        key = dir.join("runner.key").display(),
+        metrics = dir.join("metrics").display(),
+        scratch = dir.join("scratch").display(),
+        repo = repo.display(),
+        canary = canary.display(),
+        readme = readme.display(),
+    );
+    let p = dir.join("backdrill.toml");
+    std::fs::write(&p, policy).unwrap();
+    p
+}
+
+#[test]
+fn full_lifecycle() {
+    if !have_restic() {
+        eprintln!("skipping: restic not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("README.txt"), "hello from the source system\n".repeat(50)).unwrap();
+    for i in 0..10 {
+        std::fs::write(data.join(format!("doc{i}.txt")), format!("ledger line {i}\n").repeat(200)).unwrap();
+    }
+
+    restic(&repo, &["init"]);
+    for _ in 0..3 {
+        bd().arg("canary").arg(data.join(".canary")).assert().success();
+        restic(&repo, &["backup", data.to_str().unwrap()]);
+    }
+
+    bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
+    let cfg = write_policy(tmp.path(), &repo, &data);
+    bd().args(["validate", "-c"]).arg(&cfg).assert().success();
+
+    // 1. Healthy backups pass, and two distinct snapshots get drilled.
+    bd().args(["run", "-c"]).arg(&cfg).assert().success().stdout(contains("PASS files")).stdout(contains("Random"));
+    bd().args(["status", "-c"]).arg(&cfg).assert().success().stdout(contains("ok"));
+    let prom = std::fs::read_to_string(tmp.path().join("metrics/backdrill_files.prom")).unwrap();
+    assert!(prom.contains("backdrill_last_run_success{asset=\"files\"} 1"), "{prom}");
+    assert!(prom.contains("backdrill_ledger_valid{asset=\"files\"} 1"), "{prom}");
+
+    // 2. Ransomware: files get encrypted in place, the backup job dutifully
+    //    runs and exits 0. The drill must catch it.
+    for i in 0..10 {
+        let mut junk = vec![0u8; 4096];
+        rand::thread_rng().fill_bytes(&mut junk);
+        std::fs::write(data.join(format!("doc{i}.txt")), junk).unwrap();
+    }
+    bd().arg("canary").arg(data.join(".canary")).assert().success();
+    restic(&repo, &["backup", data.to_str().unwrap()]);
+    bd().args(["run", "-c"]).arg(&cfg).assert().code(1).stdout(contains("possible encrypted content"));
+    bd().args(["status", "-c"]).arg(&cfg).assert().code(1).stdout(contains("latest drill failed"));
+
+    // 3. Evidence verifies, the report reflects it, and deleting a run is detected.
+    let pubkey = tmp.path().join("runner.pub");
+    bd().args(["verify", "--pubkey"])
+        .arg(&pubkey)
+        .arg("--ledger")
+        .arg(tmp.path().join("evidence"))
+        .assert()
+        .success()
+        .stdout(contains("2 run(s)"));
+    // The latest drill failed, so the report renders but exits 1 (like `status`).
+    bd().args(["report", "-c"]).arg(&cfg).assert().code(1).stdout(contains("files"));
+
+    let mut runs = ledger_entries(&tmp.path().join("evidence/files"));
+    runs.sort();
+    bd().args(["verify", "--pubkey"]).arg(&pubkey).arg(&runs[1]).assert().success().stdout(contains("verdict=Fail"));
+    std::fs::remove_file(&runs[0]).unwrap();
+    bd().args(["verify", "--pubkey"])
+        .arg(&pubkey)
+        .arg("--ledger")
+        .arg(tmp.path().join("evidence"))
+        .assert()
+        .code(1)
+        .stdout(contains("chain broken"));
+
+    // A mistyped ledger path must not read as verified.
+    bd().args(["verify", "--pubkey"]).arg(&pubkey).arg("--ledger").arg(tmp.path().join("nope")).assert().code(2);
+    std::fs::create_dir_all(tmp.path().join("empty")).unwrap();
+    bd().args(["verify", "--pubkey"]).arg(&pubkey).arg("--ledger").arg(tmp.path().join("empty")).assert().code(1);
+
+    // Scratch restores are cleaned up.
+    assert_eq!(std::fs::read_dir(tmp.path().join("scratch")).unwrap().count(), 0);
+}
+
+#[test]
+fn stale_dump_is_caught() {
+    if !have_restic() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("README.txt"), "hello\n".repeat(100)).unwrap();
+    for i in 0..5 {
+        std::fs::write(data.join(format!("f{i}.txt")), "x\n".repeat(300)).unwrap();
+    }
+    // The dump step "failed" yesterday, so the canary is a day old, but the
+    // backup job still ran and reported success.
+    let yesterday = chrono::Utc::now() - chrono::Duration::hours(24);
+    std::fs::write(data.join(".canary"), format!("{}\n", yesterday.to_rfc3339())).unwrap();
+    restic(&repo, &["init"]);
+    restic(&repo, &["backup", data.to_str().unwrap()]);
+    bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
+    let cfg = write_policy(tmp.path(), &repo, &data);
+    bd().args(["run", "-c"]).arg(&cfg).assert().code(1).stdout(contains("captured stale data"));
+}
+
+#[test]
+fn wrong_password_is_a_recorded_failure() {
+    if !have_restic() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    std::fs::create_dir_all(&data).unwrap();
+    restic(&repo, &["init"]);
+    bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
+    let cfg = write_policy(tmp.path(), &repo, &data);
+    // A drill that cannot even open the repo is a failed drill, with evidence.
+    bd().env("E2E_RESTIC_PASSWORD", "wrong")
+        .args(["run", "-c"])
+        .arg(&cfg)
+        .assert()
+        .code(1)
+        .stdout(contains("listing snapshots failed"));
+    assert_eq!(ledger_entries(&tmp.path().join("evidence/files")).len(), 1);
+}
+
+#[test]
+fn postgres_dump_through_restic() {
+    let bin = Path::new("/usr/lib/postgresql/16/bin");
+    let root = std::fs::read_to_string("/proc/self/status")
+        .map(|s| s.lines().any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(1) == Some("0")))
+        .unwrap_or(false);
+    let pg_user = Command::new("id").arg("postgres").output().map(|o| o.status.success()).unwrap_or(false);
+    if !have_restic() || !bin.join("initdb").exists() || !root || !pg_user {
+        eprintln!("skipping: needs restic, Postgres 16, root and a postgres user");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    std::fs::create_dir_all(&data).unwrap();
+    let mut sql = String::from("CREATE TABLE orders (id int primary key, total numeric);\n");
+    for i in 1..=1200 {
+        sql.push_str(&format!("INSERT INTO orders VALUES ({i}, {i}.50);\n"));
+    }
+    std::fs::write(data.join("orders.sql"), sql).unwrap();
+    restic(&repo, &["init"]);
+    restic(&repo, &["backup", data.to_str().unwrap()]);
+    bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
+
+    let cfg_for = |expect: &str| {
+        let p = tmp.path().join("pg.toml");
+        std::fs::write(
+            &p,
+            format!(
+                r#"
+[evidence]
+dir = "{d}/evidence"
+signing_key = "{d}/runner.key"
+scratch_dir = "{d}/scratch"
+[[asset]]
+name = "orders"
+[asset.slo]
+rpo = "1h"
+test_interval = "7d"
+[asset.source]
+type = "restic"
+repository = "{repo}"
+password_env = "E2E_RESTIC_PASSWORD"
+[asset.drill]
+pick = ["latest"]
+[[asset.check]]
+type = "postgres"
+dump = "{dump}"
+bin_dir = "{bin}"
+run_as = "postgres"
+timeout = "5m"
+queries = [{{ sql = "select count(*) from orders", expect = "{expect}" }}]
+"#,
+                d = tmp.path().display(),
+                repo = repo.display(),
+                dump = data.join("orders.sql").display(),
+                bin = bin.display(),
+            ),
+        )
+        .unwrap();
+        p
+    };
+    bd().args(["run", "-c"]).arg(cfg_for(">= 1000")).assert().success().stdout(contains("1/1 queries ok"));
+    bd().args(["run", "-c"]).arg(cfg_for(">= 5000")).assert().code(1).stdout(contains("expected >= 5000"));
+    assert_eq!(std::fs::read_dir(tmp.path().join("scratch")).unwrap().count(), 0);
+}

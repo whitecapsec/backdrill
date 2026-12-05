@@ -1,0 +1,77 @@
+# backdrill policy: one [[asset]] per thing you need to be able to restore.
+# Durations accept humantime syntax: 30m, 4h, 7d, 90d.
+
+[evidence]
+# Signed, hash-chained drill results. Put this somewhere the backup host
+# cannot rewrite history, or ship it off-box after each run.
+dir = "/var/lib/backdrill/evidence"
+# Created with `backdrill keygen --out /etc/backdrill/runner.key`.
+signing_key = "/etc/backdrill/runner.key"
+# Optional: node_exporter textfile collector directory.
+metrics_dir = "/var/lib/node_exporter/textfile_collector"
+# Optional: where restores land (each drill gets a private 0700 dir that is
+# deleted afterwards). Needs room for the largest restore you drill.
+# scratch_dir = "/var/tmp"
+
+[[asset]]
+name = "orders-db"
+owner = "payments-sre"
+# Free-form control IDs; `backdrill report` maps the well-known ones.
+controls = ["ISO27001:A.8.13", "CIS:11.5", "DORA:Art.12", "NIST:CP-9(1)"]
+
+[asset.slo]
+rpo = "26h"            # newest snapshot must be younger than this
+rto = "30m"            # full restore + checks must finish within this
+test_interval = "7d"   # `backdrill status` fails if no passing drill is this recent
+
+[asset.source]
+type = "restic"
+repository = "s3:s3.amazonaws.com/acme-backups/orders"
+# Exactly one of password_env / password_file / password_command.
+password_env = "RESTIC_PASSWORD"
+host = "db-1"
+tags = ["postgres"]
+# --no-lock is on by default so the drill runner can use READ-ONLY storage
+# credentials. Give it read-only credentials: a restore tester must not be
+# able to delete the backups it tests.
+# no_lock = true
+
+[asset.drill]
+# latest proves today's RPO; random proves retention still restores.
+pick = ["latest", "random"]
+# Restore only these paths (faster, but such drills cannot claim the RTO).
+# include = ["/var/backups/orders"]
+
+# The backup job runs `backdrill canary /var/backups/orders/.canary` before
+# dumping. If the snapshot holds a canary much older than the snapshot
+# itself, the backup ran but captured stale data.
+[[asset.check]]
+type = "canary"
+path = "/var/backups/orders/.canary"
+max_lag = "2h"
+
+[[asset.check]]
+type = "size"
+min_files = 2
+min_bytes = 1_000_000
+
+[[asset.check]]
+type = "entropy"       # ransomware heuristic: share of files that look encrypted
+max_ratio = 0.2
+
+[[asset.check]]
+type = "postgres"
+dump = "/var/backups/orders/orders.dump"   # pg_dump -Fc or plain SQL
+# bin_dir = "/usr/lib/postgresql/16/bin"
+run_as = "backdrill-pg"                    # required: a dedicated unprivileged OS user
+timeout = "20m"
+queries = [
+  { sql = "select count(*) from orders", expect = ">= 1000" },
+  { sql = "select count(*) from orders where created_at > now() - interval '2 days'", expect = "> 0" },
+  { sql = "select count(*) from pg_catalog.pg_extension where extname = 'pgcrypto'", expect = "= 1" },
+]
+
+[[asset.check]]
+type = "command"
+run = "test -s var/backups/orders/schema.sql"
+timeout = "1m"

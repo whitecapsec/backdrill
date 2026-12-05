@@ -1,0 +1,136 @@
+# backdrill
+
+**Restore CI for backups.** Backing up is solved; proving recovery is not.
+backdrill restores real snapshots on a schedule, checks that the data is
+actually usable, measures how long it took, and writes signed, hash-chained
+evidence that an auditor can verify without trusting anyone's dashboard.
+
+Why this exists, with sources: [docs/market-research.md](docs/market-research.md)
+(fact-check log: [docs/fact-check.md](docs/fact-check.md)).
+
+## What a drill does
+
+1. Lists snapshots (restic today), and fails the RPO if the newest is too old.
+2. Picks the **latest** snapshot plus a **seeded random** older one (seed recorded).
+3. Restores each into a private `0700` scratch dir with `--no-lock`, so the
+   runner works with **read-only** storage credentials.
+4. Runs checks against the restored tree:
+
+   | Check | Catches |
+   | --- | --- |
+   | `canary` | Backup ran but captured stale data (dump step silently failed) |
+   | `exists`, `sha256`, `size` | Missing files, corruption, truncated backups |
+   | `entropy` | Ransomware-encrypted files that were faithfully backed up |
+   | `postgres` | Dump that does not load; SQL assertions on row counts etc. (throwaway cluster, no TCP listener) |
+   | `command` | Anything else: your app's own smoke test |
+
+5. Times restore + checks against the RTO (full restores only; sampled
+   restores are marked `partial` and never claim an RTO).
+6. Appends an [in-toto](https://in-toto.io) statement in a DSSE envelope,
+   Ed25519-signed and hash-chained per asset ([format spec](docs/predicate-restore-drill-v1.md)).
+7. Writes Prometheus textfile metrics.
+
+Infrastructure errors (wrong password, repo unreachable, empty repo) are
+recorded as **failed drills with evidence**, not swallowed.
+
+## Quick start
+
+```bash
+cargo install --path .
+```
+
+```bash
+backdrill keygen --out /etc/backdrill/runner.key
+```
+
+```bash
+backdrill init > /etc/backdrill/backdrill.toml   # then edit
+```
+
+```bash
+backdrill validate -c /etc/backdrill/backdrill.toml
+```
+
+In the backup job, write a canary right before the backup:
+
+```bash
+backdrill canary /var/backups/orders/.canary && pg_dump -Fc orders > /var/backups/orders/orders.dump && restic backup /var/backups/orders
+```
+
+Then schedule the drill (cron, systemd timer, Kubernetes CronJob) and alert on
+`status`:
+
+```bash
+backdrill run -c /etc/backdrill/backdrill.toml
+```
+
+```bash
+backdrill status -c /etc/backdrill/backdrill.toml   # exit 1 = not compliant
+```
+
+```bash
+backdrill report -c /etc/backdrill/backdrill.toml --since 90d -o recovery-evidence.md
+```
+
+Auditors verify independently with only the public key:
+
+```bash
+backdrill verify --pubkey runner.pub --ledger /var/lib/backdrill/evidence
+```
+
+Exit codes: `0` all good; `1` a drill failed, an asset is not compliant, or
+evidence does not verify (`run`, `status`, `report`, `verify`); `2` usage or
+configuration error. Runs of the same asset never overlap: a second run
+fails fast while the first holds the asset's ledger lock.
+
+## Metrics
+
+`backdrill_last_run_success`, `backdrill_last_success_timestamp_seconds`,
+`backdrill_ledger_valid`, `backdrill_snapshot_age_seconds`,
+`backdrill_restore_duration_seconds`, `backdrill_checks_failed`,
+`backdrill_chain_sequence`, … all labelled `asset`. Suggested alerts:
+`backdrill_last_run_success == 0`, `backdrill_ledger_valid == 0`,
+`time() - backdrill_last_success_timestamp_seconds > <test interval>`.
+
+## Security model
+
+- **Read-only credentials.** Backups are the attacker's first target; the
+  drill runner must not become a way to delete them. `no_lock = true` (the
+  default) lets restic restore with read-only storage access.
+- **Secrets** travel only through the child environment; remote repository
+  locations are reduced to backend + host plus a fingerprint before they are
+  logged or signed.
+- **Restored data** lands in a `0700` directory that is deleted after each
+  drill. `command` checks run your shell command with that data as the
+  working directory: only put trusted commands in the policy.
+- **Postgres** runs with `listen_addresses=''` (Unix socket in the private
+  scratch dir only), with an empty environment, as the required `run_as`
+  OS user. Loading a dump runs its SQL as a database superuser, which can
+  run OS commands as that user (`COPY ... TO PROGRAM`), so use a dedicated
+  unprivileged account, not the `postgres` account of a production host.
+- **Restored data is untrusted.** Checks refuse to follow symlinks inside the
+  restored tree and only read regular files, so a snapshot cannot point a
+  check at a host file (or at the live copy of a file it should have
+  backed up). `command` checks get a minimal environment (no secrets).
+- **Timeouts kill process groups**, including background processes a check
+  leaves behind; a full restore is stopped at the RTO.
+- **Evidence** limits: a signature proves who said it, not that it is true;
+  dropping the newest runs is only detectable if you anchor the chain head
+  elsewhere. See the [format spec](docs/predicate-restore-drill-v1.md#chain-semantics-and-limits).
+
+## Status
+
+v0.1: restic backend, local checks, local Postgres. Next: Kopia, Borg 2,
+pgBackRest backends; container/K8s sandboxes; Sigstore keyless signing and
+SCITT receipts.
+
+## Development
+
+```bash
+cargo test
+```
+
+The end-to-end tests run real `restic` and Postgres 16 when installed and
+skip otherwise.
+
+License: Apache-2.0.

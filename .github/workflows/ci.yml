@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      # This repository uses SHA-256 object IDs. actions/checkout@v4 always
+      # runs a plain `git init` (SHA-1), which cannot fetch a 64-hex commit,
+      # so check out by hand. The token goes in a per-command header, not in
+      # the stored remote URL.
+      - name: Check out (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${REPO}.git"
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$AUTH" -c protocol.version=2 fetch -q --depth=1 origin "$SHA"
+          git checkout -q --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install restic
+        run: sudo apt-get update && sudo apt-get install -y restic
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      # Run as root so the Postgres check can drop privileges with runuser,
+      # exactly as it does on a real backup host.
+      - run: cargo build --tests
+      - run: sudo -E env "PATH=$PATH" cargo test
