@@ -66,6 +66,14 @@ pub fn redact_location(s: &str) -> String {
 
     // `rest:https://u:p@host:8000/repo?x` -> `rest:https://host:8000/… sha256:…`
     if let Some(i) = s.find("://") {
+        // Only a recognisable scheme may stand before `://` (`https`,
+        // `rest:https`, `s3:http`); anything else is a noncanonical form whose
+        // prefix could itself hold a secret, so record the fingerprint alone.
+        let scheme_ok =
+            |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+        if !s[..i].split(':').all(scheme_ok) || s[..i].split(':').count() > 2 {
+            return format!("redacted {}", fingerprint());
+        }
         let rest = &s[i + 3..];
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         return format!("{}://{}/… {}", &s[..i], strip_user(&rest[..end]), fingerprint());
@@ -101,6 +109,8 @@ mod tests {
             "s3:s3.amazonaws.com/bucket/s3cr3t",
             "sftp:s3cr3t@backup-host:/srv/restic",
             "rclone:remote:s3cr3t/path",
+            "weird:s3cr3t@x://host/r",
+            "s3cr3t token://host/r",
         ] {
             let r = redact_location(secret);
             assert!(!r.contains("s3cr3t"), "{secret} -> {r}");
@@ -110,6 +120,8 @@ mod tests {
         // Same input, same fingerprint; different input, different one.
         assert_eq!(redact_location("s3:h/a"), redact_location("s3:h/a"));
         assert_ne!(redact_location("s3:h/a"), redact_location("s3:h/b"));
+        assert!(redact_location("weird:s3cr3t@x://host/r").starts_with("redacted sha256:"));
+        assert!(redact_location("s3:https://minio:9000/b").starts_with("s3:https://minio:9000/… "));
         assert_eq!(redact_location("/srv/restic"), "/srv/restic");
         assert_eq!(redact_location("C:/restic"), "C:/restic");
     }
