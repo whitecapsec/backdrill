@@ -274,3 +274,49 @@ queries = [{{ sql = "select count(*) from orders", expect = "{expect}" }}]
     bd().args(["run", "-c"]).arg(cfg_for(">= 5000")).assert().code(1).stdout(contains("expected >= 5000"));
     assert_eq!(std::fs::read_dir(tmp.path().join("scratch")).unwrap().count(), 0);
 }
+
+#[test]
+fn doctor_preflight() {
+    if !have_restic() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("README.txt"), "hello\n".repeat(100)).unwrap();
+    restic(&repo, &["init"]);
+    restic(&repo, &["backup", data.to_str().unwrap()]);
+
+    // Missing key: a hard failure, exit 1.
+    let cfg = write_policy(tmp.path(), &repo, &data);
+    bd().args(["doctor", "-c"]).arg(&cfg).assert().code(1).stdout(contains("[FAIL] global: signing key"));
+
+    bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
+    // A local repo we own is writable: a warning, not a failure...
+    bd().args(["doctor", "-c"])
+        .arg(&cfg)
+        .assert()
+        .success()
+        .stdout(contains("can WRITE to the repository"))
+        .stdout(contains("full restore needs about"))
+        .stdout(contains("snapshot(s); newest"));
+    // ...unless --strict.
+    bd().args(["doctor", "--strict", "-c"]).arg(&cfg).assert().code(1);
+
+    // Simulate read-only storage: a restic wrapper that refuses to write locks.
+    let wrapper = tmp.path().join("ro-restic");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\ncase \" $* \" in *\" --no-lock \"*|*\" version \"*) exec restic \"$@\";; esac\n\
+         echo 'Fatal: unable to create lock in backend: open locks/x: permission denied' >&2; exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let policy = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("type = \"restic\"\n", &format!("type = \"restic\"\nbinary = \"{}\"\n", wrapper.display()));
+    std::fs::write(&cfg, policy).unwrap();
+    bd().args(["doctor", "--strict", "-c"]).arg(&cfg).assert().success().stdout(contains("credentials are read-only"));
+    // And a real drill still works with read-only storage (thanks to --no-lock).
+    bd().args(["run", "-c"]).arg(&cfg).assert().stdout(contains("restored"));
+}

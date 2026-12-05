@@ -8,6 +8,7 @@
 pub mod attest;
 pub mod backend;
 pub mod checks;
+pub mod doctor;
 pub mod drill;
 pub mod evidence;
 pub mod exec;

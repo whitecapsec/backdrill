@@ -457,7 +457,7 @@ const PRIVILEGED_GROUPS: &[&str] = &[
 /// (primary or supplementary), or membership of a well-known privileged
 /// group would hand untrusted backup contents the host. Whether the account
 /// is otherwise dedicated cannot be checked here; the docs ask for one.
-fn check_account(user: &str) -> Result<()> {
+pub(crate) fn check_account(user: &str) -> Result<()> {
     let id = |flag: &str| -> Result<String> {
         let mut c = Command::new("id");
         clean_env(&mut c, None);
@@ -482,7 +482,7 @@ fn check_account(user: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_root() -> Result<bool> {
+pub(crate) fn is_root() -> Result<bool> {
     if let Ok(s) = fs::read_to_string("/proc/self/status") {
         // `Uid:\treal\teffective\tsaved\tfs`
         if let Some(l) = s.lines().find(|l| l.starts_with("Uid:")) {

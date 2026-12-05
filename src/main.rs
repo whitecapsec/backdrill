@@ -27,6 +27,17 @@ enum Cmd {
         #[arg(long, default_value = "backdrill.key")]
         out: PathBuf,
     },
+    /// Pre-flight checks: keys, directories, repository access, read-only
+    /// credentials, scratch space, Postgres prerequisites. Exit 1 on failure.
+    Doctor {
+        #[arg(short, long, default_value = "backdrill.toml")]
+        config: PathBuf,
+        /// Treat warnings as failures.
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Parse and validate a policy file.
     Validate {
         #[arg(short, long, default_value = "backdrill.toml")]
@@ -102,6 +113,25 @@ fn real_main() -> Result<ExitCode> {
             println!("keyid {}", attest::keyid(&vk));
             println!("Keep the secret key off the backup host if you can; anyone holding it can forge evidence.");
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Doctor { config, strict, json } => {
+            use backdrill::doctor::Level;
+            let findings = backdrill::doctor::run(&config);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&findings)?);
+            } else {
+                for f in &findings {
+                    let tag = match f.level {
+                        Level::Ok => " ok ",
+                        Level::Warn => "warn",
+                        Level::Fail => "FAIL",
+                    };
+                    println!("[{tag}] {}: {}", f.scope, f.msg);
+                }
+            }
+            let worst = findings.iter().map(|f| f.level).max().unwrap_or(Level::Ok);
+            let bad = worst == Level::Fail || (strict && worst == Level::Warn);
+            Ok(if bad { ExitCode::from(1) } else { ExitCode::SUCCESS })
         }
         Cmd::Validate { config } => {
             let p = Policy::load(&config)?;
