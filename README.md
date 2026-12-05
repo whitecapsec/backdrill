@@ -97,8 +97,9 @@ fails fast while the first holds the asset's ledger lock.
 - **Read-only credentials.** Backups are the attacker's first target; the
   drill runner must not become a way to delete them. `no_lock = true` (the
   default) lets restic restore with read-only storage access.
-- **Secrets** travel only through the child environment; repository URLs are
-  stripped of `user:pass@` before they are logged or signed.
+- **Secrets** travel only through the child environment; remote repository
+  locations are reduced to backend + host plus a fingerprint before they are
+  logged or signed.
 - **Restored data** lands in a `0700` directory that is deleted after each
   drill. `command` checks run your shell command with that data as the
   working directory: only put trusted commands in the policy.

@@ -50,28 +50,38 @@ pub fn from_source(src: &Source) -> Box<dyn Backend> {
     }
 }
 
-/// Make a repository location safe to log and sign: drop `user:pass@`
-/// userinfo, and drop any query string or fragment entirely, since those
-/// commonly carry tokens or signed-URL credentials (`?token=…`, `?sig=…`).
-/// Dropping them all is deliberate: guessing which parameters are secret
-/// would miss some.
+/// Make a repository location safe to log and sign.
+///
+/// Remote locations keep only the backend prefix and host; userinfo, the
+/// path, query string and fragment are dropped, because any of them can
+/// carry a token (`user:pass@`, `/<token>/repo`, `?sig=…`). Guessing which
+/// part is secret would miss some. In their place goes a fingerprint,
+/// `sha256:<16 hex>` of the full original string, so an auditor who knows the
+/// real location can confirm it without the evidence revealing it. Local
+/// filesystem paths are kept as-is.
 pub fn redact_location(s: &str) -> String {
-    let (base, had_extra) = match s.find(['?', '#']) {
-        Some(i) => (&s[..i], true),
-        None => (s, false),
-    };
-    let mut out = base.to_string();
-    if let Some(scheme_end) = base.find("://") {
-        let rest = &base[scheme_end + 3..];
-        let host_end = rest.find('/').unwrap_or(rest.len());
-        if let Some(at) = rest[..host_end].rfind('@') {
-            out = format!("{}://***@{}", &base[..scheme_end], &rest[at + 1..]);
+    use sha2::{Digest, Sha256};
+    let fingerprint = || format!("sha256:{}", &hex::encode(Sha256::digest(s.as_bytes()))[..16]);
+    let strip_user = |host: &str| host.rsplit_once('@').map_or(host, |(_, h)| h).to_string();
+
+    // `rest:https://u:p@host:8000/repo?x` -> `rest:https://host:8000/… sha256:…`
+    if let Some(i) = s.find("://") {
+        let rest = &s[i + 3..];
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        return format!("{}://{}/… {}", &s[..i], strip_user(&rest[..end]), fingerprint());
+    }
+    // restic backend syntax without a URL: `s3:host/bucket`, `sftp:user@host:/p`,
+    // `b2:bucket:path`, `rclone:remote:path`.
+    if let Some((prefix, rest)) = s.split_once(':') {
+        let is_backend = !prefix.is_empty()
+            && prefix.len() > 1 // not a Windows drive letter
+            && prefix.chars().all(|c| c.is_ascii_alphanumeric());
+        if is_backend {
+            let end = rest.find(['/', ':', '?', '#']).unwrap_or(rest.len());
+            return format!("{prefix}:{}/… {}", strip_user(&rest[..end]), fingerprint());
         }
     }
-    if had_extra {
-        out.push_str("?***");
-    }
-    out
+    s.to_string()
 }
 
 #[cfg(test)]
@@ -79,12 +89,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redacts_userinfo() {
-        assert_eq!(redact_location("rest:https://u:p@host:8000/repo"), "rest:https://***@host:8000/repo");
-        assert_eq!(redact_location("s3:s3.amazonaws.com/bucket"), "s3:s3.amazonaws.com/bucket");
+    fn redacts_everything_but_backend_and_host() {
+        let r = redact_location("rest:https://u:p@host:8000/repo");
+        assert!(r.starts_with("rest:https://host:8000/… sha256:"), "{r}");
+        for secret in [
+            "rest:https://host/repo?token=s3cr3t",
+            "rest:https://host/r#s3cr3t",
+            "rest:https://host/s3cr3t@repo",
+            "rest:https://host/s3cr3t/repo",
+            "rest:https://host?sig=s3cr3t@def/r",
+            "s3:s3.amazonaws.com/bucket/s3cr3t",
+            "sftp:s3cr3t@backup-host:/srv/restic",
+            "rclone:remote:s3cr3t/path",
+        ] {
+            let r = redact_location(secret);
+            assert!(!r.contains("s3cr3t"), "{secret} -> {r}");
+            assert!(r.contains(" sha256:"), "{secret} -> {r}");
+        }
+        assert_eq!(redact_location("s3:s3.amazonaws.com/b").split(' ').next(), Some("s3:s3.amazonaws.com/…"));
+        // Same input, same fingerprint; different input, different one.
+        assert_eq!(redact_location("s3:h/a"), redact_location("s3:h/a"));
+        assert_ne!(redact_location("s3:h/a"), redact_location("s3:h/b"));
         assert_eq!(redact_location("/srv/restic"), "/srv/restic");
-        assert_eq!(redact_location("rest:https://host/repo?token=s3cr3t&x=1"), "rest:https://host/repo?***");
-        assert_eq!(redact_location("rest:https://u:p@host/r#frag-secret"), "rest:https://***@host/r?***");
-        assert_eq!(redact_location("rest:https://host?sig=abc@def/r"), "rest:https://host?***");
+        assert_eq!(redact_location("C:/restic"), "C:/restic");
     }
 }

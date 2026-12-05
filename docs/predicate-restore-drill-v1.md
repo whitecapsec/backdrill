@@ -27,7 +27,7 @@ one producer.
 | `asset`, `owner`, `controls[]` | What was tested, who owns it, which control IDs it evidences |
 | `runId`, `startedAt`, `finishedAt` | Run identity and wall-clock window (UTC, RFC 3339) |
 | `runner` | `{tool, version, host}` |
-| `backend` | `{kind, version, location}`; credentials stripped from `location` |
+| `backend` | `{kind, version, location}`. For remote repositories `location` keeps only the backend prefix and host, then `sha256:<16 hex>` of the full repository string: userinfo, path, query and fragment can all carry tokens, so none are recorded. Local paths are kept |
 | `slo` | `{rpoSeconds, rtoSeconds?, testIntervalSeconds}` declared by policy |
 | `selection` | `{seed, candidates, candidateIds, candidatesDigest}`. `candidateIds` lists every candidate snapshot oldest-first (ties by ID); `candidatesDigest` = SHA-256 of those IDs joined by `\n`. The seed is not chosen by the runner: `seed` = first 8 bytes, big-endian, of SHA-256(`"backdrill-seed-v1\n" + asset + "\n" + (chain.previous or "genesis") + "\n" + candidatesDigest`). The `random` pick is ChaCha20 seeded with it over `candidateIds`, so a verifier can recompute every pick from the statement alone, and re-running until a good snapshot comes up leaves the discarded runs in the chain |
 | `rpo` | `{latestSnapshotTime, ageSeconds, met}`: age of the newest snapshot at drill time. A snapshot dated more than 5 minutes in the future makes `met` false |

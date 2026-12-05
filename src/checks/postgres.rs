@@ -51,8 +51,10 @@ pub fn run(pg: &PostgresCheck, ctx: &Ctx) -> Result<String> {
     if !is_root()? {
         bail!("run_as = {user:?} needs backdrill to run as root (it uses runuser)");
     }
-    check_account(&user)?;
+    // Validate the restored dump first (cheap, and independent of the host's
+    // accounts), then the account it would run as.
     let src = ctx.resolve_file(&pg.dump).with_context(|| format!("dump {}", pg.dump))?;
+    check_account(&user)?;
     let timeout = pg.timeout.unwrap_or(DEFAULT_TIMEOUT);
 
     let mut c = Cluster::new(ctx.scratch, pg.bin_dir.clone(), user, timeout)?;
@@ -433,25 +435,48 @@ fn runuser() -> &'static str {
 }
 
 /// Postgres checks the effective uid, so we do too.
+/// Groups whose members can usually reach root or other users' data.
+const PRIVILEGED_GROUPS: &[&str] = &[
+    "root",
+    "wheel",
+    "sudo",
+    "admin",
+    "adm",
+    "docker",
+    "lxd",
+    "incus-admin",
+    "libvirt",
+    "disk",
+    "shadow",
+    "kmem",
+    "systemd-journal",
+];
+
 /// Refuse accounts whose compromise would be worse than the drill itself.
-/// The dump's SQL can run OS commands as this user, so uid 0 (root) or
-/// primary gid 0 (root-group files) would hand untrusted backup contents
-/// the host. Whether the account is otherwise dedicated cannot be checked
-/// here; the policy docs and error messages ask for one.
+/// The dump's SQL can run OS commands as this user, so uid 0, any group id 0
+/// (primary or supplementary), or membership of a well-known privileged
+/// group would hand untrusted backup contents the host. Whether the account
+/// is otherwise dedicated cannot be checked here; the docs ask for one.
 fn check_account(user: &str) -> Result<()> {
-    let id = |flag: &str| -> Result<u32> {
+    let id = |flag: &str| -> Result<String> {
         let mut c = Command::new("id");
         clean_env(&mut c, None);
         c.args([flag, "--", user]);
         let out = exec::run_ok(&mut c, Some(Duration::from_secs(10)))
             .with_context(|| format!("run_as user {user:?} does not exist"))?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().context("parsing `id` output")
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
-    let (uid, gid) = (id("-u")?, id("-g")?);
-    if uid == 0 || gid == 0 {
+    let uid: u32 = id("-u")?.parse().context("parsing `id -u` output")?;
+    let gids: Vec<u32> =
+        id("-G")?.split_whitespace().map(str::parse).collect::<Result<_, _>>().context("parsing `id -G` output")?;
+    let names = id("-Gn")?;
+    let bad: Vec<&str> = names.split_whitespace().filter(|g| PRIVILEGED_GROUPS.contains(g)).collect();
+    if uid == 0 || gids.contains(&0) || !bad.is_empty() {
         bail!(
-            "run_as = {user:?} has uid {uid} / primary gid {gid}: a restored dump can run OS commands as \
-             this account, so it must be a dedicated unprivileged user (uid and primary gid not 0)"
+            "run_as = {user:?} is privileged (uid {uid}, groups {names}): a restored dump can run OS \
+             commands as this account, so it must be a dedicated unprivileged user with no group id 0 \
+             and no membership of {}",
+            PRIVILEGED_GROUPS.join("/")
         );
     }
     Ok(())
