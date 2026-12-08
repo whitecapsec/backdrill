@@ -13,6 +13,12 @@ metrics_dir = "/var/lib/node_exporter/textfile_collector"
 # deleted afterwards). Needs room for the largest restore you drill.
 # scratch_dir = "/var/tmp"
 
+# Publish every ledger head somewhere this host cannot rewrite, so deleting
+# the newest (failed) runs is detectable. Set exactly one of dir / command.
+[evidence.anchor]
+# dir = "/mnt/worm/backdrill-anchors"
+command = "aws s3 cp \"$BACKDRILL_ANCHOR_FILE\" \"s3://acme-backdrill-anchors/$BACKDRILL_ASSET/$BACKDRILL_SEQUENCE.json\""
+
 [[asset]]
 name = "orders-db"
 owner = "payments-sre"

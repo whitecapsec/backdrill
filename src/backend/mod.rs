@@ -32,6 +32,19 @@ pub struct RestoreStats {
     pub bytes: u64,
 }
 
+/// Outcome of asking whether the drill's storage credentials can write.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WriteProbe {
+    /// A write was refused: the credentials look read-only.
+    ReadOnly(String),
+    /// A harmless write (e.g. a lock file) succeeded.
+    Writable,
+    /// The backend cannot tell.
+    Unsupported,
+    /// The probe failed for some other reason.
+    Unknown(String),
+}
+
 pub trait Backend {
     /// Short engine name, e.g. `"restic"`.
     fn kind(&self) -> &'static str;
@@ -42,6 +55,15 @@ pub trait Backend {
     fn snapshots(&self) -> Result<Vec<Snapshot>>;
     /// Restore one snapshot into `target`, giving up after `timeout`.
     fn restore(&self, snap: &Snapshot, target: &Path, include: &[String], timeout: Duration) -> Result<RestoreStats>;
+    /// Can the configured credentials write to the repository? Used by
+    /// `backdrill doctor`; must leave the repository as it found it.
+    fn probe_write(&self) -> Result<WriteProbe> {
+        Ok(WriteProbe::Unsupported)
+    }
+    /// Bytes a full restore of `snap` would write, if the backend knows.
+    fn restore_size(&self, _snap: &Snapshot) -> Result<Option<u64>> {
+        Ok(None)
+    }
 }
 
 pub fn from_source(src: &Source) -> Box<dyn Backend> {

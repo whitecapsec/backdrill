@@ -23,6 +23,10 @@ use crate::select;
 pub struct Outcome {
     pub statement: DrillStatement,
     pub path: PathBuf,
+    /// `sha256:<hex>` of the ledger entry file just written.
+    pub digest: String,
+    /// `None`: no anchor configured. `Some(Err)`: publishing failed.
+    pub anchor: Option<std::result::Result<String, String>>,
 }
 
 pub fn run_asset(policy: &Policy, asset: &Asset, sk: &SigningKey) -> Result<Outcome> {
@@ -154,7 +158,14 @@ pub fn run_with_backend(policy: &Policy, asset: &Asset, sk: &SigningKey, backend
         },
     };
     let path = ledger.append(&lock, &statement, sk)?;
-    Ok(Outcome { statement, path })
+    let digest = attest::digest_bytes(&std::fs::read(&path)?);
+    // Anchor while still holding the lock, so anchors land in chain order.
+    let anchor = policy.evidence.anchor.as_ref().map(|cfg| {
+        let a = crate::anchor::Anchor::for_entry(&statement, &digest, &attest::keyid(&sk.verifying_key()));
+        crate::anchor::publish(cfg, &a, &scratch_base).map_err(|e| format!("{e:#}"))
+    });
+    drop(lock);
+    Ok(Outcome { statement, path, digest, anchor })
 }
 
 /// `seed = first 8 bytes (big-endian) of SHA-256("backdrill-seed-v1\n" +

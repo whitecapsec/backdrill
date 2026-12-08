@@ -56,6 +56,27 @@ pub struct EvidenceConfig {
     /// Scratch area for restores. Defaults to the system temp dir.
     #[serde(default)]
     pub scratch_dir: Option<PathBuf>,
+    /// Where to publish each new ledger head so truncation or rewrites of
+    /// the ledger are detectable. Strongly recommended.
+    #[serde(default)]
+    pub anchor: Option<AnchorConfig>,
+}
+
+/// Exactly one of `dir` or `command`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnchorConfig {
+    /// A directory on write-once storage (or one the drill host can only
+    /// append to). Also read back by `backdrill status`.
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    /// A shell command that uploads `$BACKDRILL_ANCHOR_FILE`, e.g. to an S3
+    /// bucket with Object Lock. Gets BACKDRILL_ASSET, BACKDRILL_SEQUENCE and
+    /// BACKDRILL_DIGEST too.
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(with = "hduration::option", default)]
+    pub timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -258,6 +279,11 @@ impl Policy {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(a) = &self.evidence.anchor {
+            if a.dir.is_some() == a.command.is_some() {
+                bail!("evidence.anchor: set exactly one of `dir` or `command`");
+            }
+        }
         let mut names = HashSet::new();
         for a in &self.assets {
             if !is_safe_name(&a.name) {

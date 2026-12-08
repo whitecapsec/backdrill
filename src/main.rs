@@ -27,6 +27,17 @@ enum Cmd {
         #[arg(long, default_value = "backdrill.key")]
         out: PathBuf,
     },
+    /// Pre-flight checks: keys, directories, repository access, read-only
+    /// credentials, scratch space, Postgres prerequisites. Exit 1 on failure.
+    Doctor {
+        #[arg(short, long, default_value = "backdrill.toml")]
+        config: PathBuf,
+        /// Treat warnings as failures.
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Parse and validate a policy file.
     Validate {
         #[arg(short, long, default_value = "backdrill.toml")]
@@ -61,6 +72,10 @@ enum Cmd {
         /// Ledger directory to verify (every asset's chain).
         #[arg(long)]
         ledger: Option<PathBuf>,
+        /// Anchor store (a WORM mount, or a local copy synced from it) to check
+        /// the ledger against, detecting deleted or rewritten runs.
+        #[arg(long, requires = "ledger")]
+        anchors: Option<PathBuf>,
         /// Individual `.dsse.json` envelope files.
         files: Vec<PathBuf>,
     },
@@ -103,6 +118,25 @@ fn real_main() -> Result<ExitCode> {
             println!("Keep the secret key off the backup host if you can; anyone holding it can forge evidence.");
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Doctor { config, strict, json } => {
+            use backdrill::doctor::Level;
+            let findings = backdrill::doctor::run(&config);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&findings)?);
+            } else {
+                for f in &findings {
+                    let tag = match f.level {
+                        Level::Ok => " ok ",
+                        Level::Warn => "warn",
+                        Level::Fail => "FAIL",
+                    };
+                    println!("[{tag}] {}: {}", f.scope, f.msg);
+                }
+            }
+            let worst = findings.iter().map(|f| f.level).max().unwrap_or(Level::Ok);
+            let bad = worst == Level::Fail || (strict && worst == Level::Warn);
+            Ok(if bad { ExitCode::from(1) } else { ExitCode::SUCCESS })
+        }
         Cmd::Validate { config } => {
             let p = Policy::load(&config)?;
             for a in &p.assets {
@@ -130,7 +164,7 @@ fn real_main() -> Result<ExitCode> {
             }
             Ok(if st.iter().all(|s| s.compliant) { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
-        Cmd::Verify { pubkey, ledger, files } => {
+        Cmd::Verify { pubkey, ledger, anchors, files } => {
             let keys = load_keys(&pubkey)?;
             if ledger.is_none() && files.is_empty() {
                 bail!("give envelope files or --ledger DIR");
@@ -171,12 +205,37 @@ fn real_main() -> Result<ExitCode> {
                     println!("FAIL {}: unexpected entry {name:?} (not a plain asset directory)", dir.display());
                     bad = true;
                 }
-                for a in assets {
-                    match l.verify(&a, &keys) {
-                        Ok(entries) => println!(
-                            "ok   {a}: {} run(s), head {}",
+                // With anchors, an asset that has anchors but no ledger at all
+                // (deleted wholesale) must be reported too.
+                let mut names = assets;
+                if let Some(store) = &anchors {
+                    if !store.is_dir() {
+                        bail!("anchor store {} does not exist", store.display());
+                    }
+                    names.extend(Ledger::new(store).assets()?);
+                    names.sort();
+                    names.dedup();
+                }
+                for a in names {
+                    let checked = l.verify(&a, &keys).and_then(|entries| {
+                        let anchored = match &anchors {
+                            Some(store) => {
+                                Some(backdrill::anchor::check(&entries, &backdrill::anchor::load(store, &a)?)?)
+                            }
+                            None => None,
+                        };
+                        Ok((entries, anchored))
+                    });
+                    match checked {
+                        Ok((entries, anchored)) => println!(
+                            "ok   {a}: {} run(s), head {}{}",
                             entries.len(),
-                            entries.last().map(|e| e.digest.as_str()).unwrap_or("-")
+                            entries.last().map(|e| e.digest.as_str()).unwrap_or("-"),
+                            match anchored {
+                                Some(0) => ", NO anchors found".to_string(),
+                                Some(n) => format!(", anchored through sequence {n}"),
+                                None => String::new(),
+                            }
                         ),
                         Err(e) => {
                             bad = true;
@@ -194,7 +253,17 @@ fn real_main() -> Result<ExitCode> {
             let ledgers: Vec<report::AssetLedger> = policy
                 .assets
                 .iter()
-                .map(|a| report::AssetLedger { asset: a.name.clone(), entries: l.verify(&a.name, &keys) })
+                .map(|a| {
+                    // Anchored ledgers must also match their anchors to count.
+                    let mut anchored = None;
+                    let entries = l.verify(&a.name, &keys).and_then(|e| {
+                        if let Some(dir) = policy.evidence.anchor.as_ref().and_then(|x| x.dir.as_ref()) {
+                            anchored = Some(backdrill::anchor::check(&e, &backdrill::anchor::load(dir, &a.name)?)?);
+                        }
+                        Ok(e)
+                    });
+                    report::AssetLedger { asset: a.name.clone(), entries, anchored }
+                })
                 .collect();
             let now = chrono::Utc::now();
             let md = report::markdown(&policy, &ledgers, now - chrono::Duration::from_std(since)?, now);
@@ -247,6 +316,7 @@ fn cmd_run(config: &Path, only: &[String], json: bool) -> Result<ExitCode> {
                 statement: &out.statement,
                 last_success: verified.as_ref().ok().and_then(|e| metrics::last_success(e)),
                 ledger_valid: verified.is_ok(),
+                anchored: out.anchor.as_ref().map(|r| r.is_ok()),
             });
             if let Err(e) = metrics::write(dir, &asset.name, &body) {
                 eprintln!("backdrill: warning: writing metrics for {}: {e:#}", asset.name);
@@ -282,6 +352,16 @@ fn cmd_run(config: &Path, only: &[String], json: bool) -> Result<ExitCode> {
             for f in &p.failures {
                 println!("  ! {f}");
             }
+        }
+        // Without its anchor, deleting this run later would go unnoticed:
+        // that is an operational failure even when the drill passed.
+        match &out.anchor {
+            Some(Ok(to)) => println!("  anchored seq {} -> {to}", p.chain.sequence),
+            Some(Err(e)) => {
+                all_pass = false;
+                println!("FAIL {} anchor not published: {e}", asset.name);
+            }
+            None => {}
         }
     }
     Ok(if all_pass { ExitCode::SUCCESS } else { ExitCode::from(1) })

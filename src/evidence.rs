@@ -233,12 +233,21 @@ impl Ledger {
             .write(true)
             .open(dir.join(".lock"))
             .with_context(|| format!("opening lock in {}", dir.display()))?;
-        match f.try_lock() {
-            Ok(()) => Ok(AssetLock { asset: asset.to_string(), _file: f }),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                bail!("another backdrill run holds the lock for asset {asset:?}")
+        // Retry briefly: a child process forked by another thread can hold a
+        // copy of a just-released lock's descriptor until it execs. A real
+        // competing drill holds the lock for minutes, not milliseconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(AssetLock { asset: asset.to_string(), _file: f }),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    bail!("another backdrill run holds the lock for asset {asset:?}")
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking ledger"),
             }
-            Err(std::fs::TryLockError::Error(e)) => Err(e).context("locking ledger"),
         }
     }
 

@@ -1,0 +1,21 @@
+# Daily restore drill. Change the schedule with `systemctl edit backdrill.timer`:
+#   [Timer]
+#   OnCalendar=
+#   OnCalendar=Mon *-*-* 03:00
+# Keep it well inside the policy's shortest test_interval.
+
+[Unit]
+Description=Daily backdrill restore drill
+Documentation=https://github.com/rootbid/fix-bt/blob/main/docs/install.md
+
+[Timer]
+# After the nightly backups have finished; spread out so several hosts do not
+# all hit the backup repository at the same moment.
+OnCalendar=*-*-* 04:00
+RandomizedDelaySec=2h
+# Run at boot if the host was off when a drill was due.
+Persistent=true
+Unit=backdrill.service
+
+[Install]
+WantedBy=timers.target

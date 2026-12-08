@@ -63,8 +63,14 @@ Limits, stated plainly:
 1. The signature proves **the key holder** made the statement, not that it is
    true. Keep the signing key off the host that holds backup credentials when
    you can, and treat the drill host as part of your trusted computing base.
-2. Dropping the **newest** runs is not detectable from the chain alone. Anchor
-   the head digest (`backdrill verify --ledger` prints it) somewhere the runner
-   cannot rewrite: a ticket, a WORM bucket, a transparency log.
+2. Dropping the **newest** runs (or rebuilding the whole chain with a stolen
+   key) is not detectable from the chain alone. Configure `[evidence.anchor]`:
+   after every run backdrill writes an anchor record, `{asset, sequence,
+   digest, finishedAt, verdict, keyid}`, to `<store>/<asset>/<sequence>.json`
+   on storage the runner cannot rewrite (a write-once mount, or an S3 bucket
+   with Object Lock via `command`). `backdrill verify --anchors <store>` and
+   `backdrill status` then fail if the ledger ends before the newest anchor or
+   if an anchored entry's digest changed. Anchors are unsigned: their trust is
+   the storage's refusal to rewrite.
 3. A future version will support Sigstore keyless signing and SCITT
    transparency receipts; the predicate is designed to carry over unchanged.

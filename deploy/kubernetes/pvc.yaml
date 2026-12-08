@@ -1,0 +1,16 @@
+# Evidence ledger: signed, hash-chained drill results, a few KiB per run.
+# backdrill takes a per-asset lock file in here; use storage with working
+# POSIX locks (most block storage; avoid NFS without lock support).
+# Ship the evidence off the cluster too (or anchor the chain head, see
+# evidence.anchor): whoever controls this volume can drop the newest runs.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: backdrill-evidence
+  namespace: backdrill
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+  # storageClassName: standard

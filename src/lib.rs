@@ -5,9 +5,11 @@
 //! long it took, and records signed, hash-chained evidence an auditor can
 //! verify without trusting backdrill's own dashboard.
 
+pub mod anchor;
 pub mod attest;
 pub mod backend;
 pub mod checks;
+pub mod doctor;
 pub mod drill;
 pub mod evidence;
 pub mod exec;

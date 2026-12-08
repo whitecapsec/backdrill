@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use super::{redact_location, Backend, RestoreStats, Snapshot};
+use super::{redact_location, Backend, RestoreStats, Snapshot, WriteProbe};
 use crate::exec;
 use crate::policy::ResticSource;
 
@@ -41,6 +41,10 @@ impl Restic {
     }
 
     fn command(&self) -> Result<Command> {
+        self.command_with(self.cfg.no_lock)
+    }
+
+    fn command_with(&self, no_lock: bool) -> Result<Command> {
         let mut c = Command::new(self.binary());
         c.env("RESTIC_REPOSITORY", &self.cfg.repository).env_remove("RESTIC_REPOSITORY_FILE");
         // When the policy names a password source, it must be the only one:
@@ -61,12 +65,29 @@ impl Restic {
         } else if let Some(cmd) = &self.cfg.password_command {
             c.env("RESTIC_PASSWORD_COMMAND", cmd);
         }
-        if self.cfg.no_lock {
+        if no_lock {
             c.arg("--no-lock");
         }
         c.arg("--no-cache").arg("--quiet");
         Ok(c)
     }
+}
+
+/// Classify the stderr of a locking restic command that failed.
+pub fn classify_lock_failure(stderr: &str) -> WriteProbe {
+    let tail = stderr.trim().lines().last().unwrap_or("").to_string();
+    let l = stderr.to_ascii_lowercase();
+    let refused = ["permission denied", "access denied", "accessdenied", "read-only", "forbidden", "403"];
+    if l.contains("lock") && refused.iter().any(|r| l.contains(r)) {
+        WriteProbe::ReadOnly(tail)
+    } else {
+        WriteProbe::Unknown(tail)
+    }
+}
+
+#[derive(Deserialize)]
+struct RestoreSize {
+    total_size: u64,
 }
 
 pub fn parse_snapshots(json: &[u8]) -> Result<Vec<Snapshot>> {
@@ -131,6 +152,28 @@ impl Backend for Restic {
         }
         Ok(stats)
     }
+
+    /// Run a read-only command *without* `--no-lock`: restic then creates
+    /// and removes a lock file, which only works with write access. Nothing
+    /// else in the repository changes.
+    fn probe_write(&self) -> Result<WriteProbe> {
+        let mut c = self.command_with(false)?;
+        c.args(["snapshots", "--json", "--latest", "1"]);
+        let out = exec::run(&mut c, Some(Duration::from_secs(300)))?;
+        Ok(if out.status.success() {
+            WriteProbe::Writable
+        } else {
+            classify_lock_failure(&String::from_utf8_lossy(&out.stderr))
+        })
+    }
+
+    fn restore_size(&self, snap: &Snapshot) -> Result<Option<u64>> {
+        let mut c = self.command()?;
+        c.args(["stats", "--mode", "restore-size", "--json"]).arg(&snap.id);
+        let out = exec::run_ok(&mut c, Some(Duration::from_secs(1800)))?;
+        let r: RestoreSize = serde_json::from_slice(&out.stdout).context("parsing `restic stats --json`")?;
+        Ok(Some(r.total_size))
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +192,16 @@ mod tests {
         assert_eq!(s[0].time.to_rfc3339(), "2026-12-04T04:30:00.123456789+00:00");
         assert_eq!(s[0].tags, vec!["pg"]);
         assert!(s[1].tags.is_empty());
+    }
+
+    #[test]
+    fn classifies_lock_failures() {
+        let s3 = "Fatal: unable to create lock in backend: repository is already locked? \
+                  AccessDenied: Access Denied, status code: 403";
+        assert!(matches!(classify_lock_failure(s3), WriteProbe::ReadOnly(_)));
+        let fs = "unable to create lock in backend: open /r/locks/x: read-only file system";
+        assert!(matches!(classify_lock_failure(fs), WriteProbe::ReadOnly(_)));
+        assert!(matches!(classify_lock_failure("Fatal: wrong password or no key found"), WriteProbe::Unknown(_)));
     }
 
     #[test]

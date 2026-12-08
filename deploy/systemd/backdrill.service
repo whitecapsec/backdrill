@@ -1,0 +1,84 @@
+# backdrill restore drill, started by backdrill.timer.
+#
+# Install:
+#   install -m 0644 backdrill.service backdrill.timer /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now backdrill.timer
+# Run once by hand:      systemctl start backdrill.service
+# Logs:                  journalctl -u backdrill.service
+#
+# Paths below match examples/policy.toml. If you change evidence.dir,
+# evidence.metrics_dir or evidence.scratch_dir in the policy, change
+# ReadWritePaths= to match (or use `systemctl edit backdrill.service`).
+
+[Unit]
+Description=backdrill restore drill
+Documentation=https://github.com/rootbid/fix-bt/blob/main/docs/install.md
+Wants=network-online.target
+After=network-online.target
+# Optional: page someone when the drill itself fails (exit 1 = a drill failed,
+# 2 = configuration error). Provide your own notify@.service.
+#OnFailure=notify@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/backdrill run -c /etc/backdrill/backdrill.toml
+# RESTIC_PASSWORD, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY (read-only!),
+# B2_ACCOUNT_ID, ... one VAR=value per line. chmod 0600, owned by root.
+EnvironmentFile=-/etc/backdrill/env
+
+# Runs as root: the postgres check starts its throwaway cluster as the
+# policy's unprivileged `run_as` user via runuser(1), and restic restores
+# file ownership. Drop privileges per check, not per service.
+User=root
+UMask=0077
+# A stuck restore must not run forever; backdrill also stops a full restore
+# at the asset's RTO. Raise this if your largest drill legitimately needs it.
+TimeoutStartSec=6h
+# Do not lower CPU/IO priority (Nice=, IOSchedulingClass=idle): restore time
+# is measured against the RTO and would be skewed.
+
+# --- Hardening ---------------------------------------------------------------
+# NoNewPrivileges= is deliberately NOT set: the postgres check switches to
+# its run_as user with runuser(1) through PAM, and on SELinux hosts (RHEL &
+# co.) that transition can be refused under no_new_privs. On Debian/Ubuntu
+# without SELinux, root running runuser under no_new_privs works, so you may
+# add NoNewPrivileges=yes there after one successful test drill. The other
+# options below do not imply it because the service keeps CAP_SYS_ADMIN;
+# do not add User=<non-root> or drop CAP_SYS_ADMIN if you use postgres checks.
+ProtectSystem=strict
+# Evidence ledger (and its per-asset lock files). StateDirectory= creates it;
+# 0711 lets the postgres run_as user traverse it (no listing) if you put
+# scratch_dir under it.
+StateDirectory=backdrill
+StateDirectoryMode=0711
+ReadWritePaths=/var/lib/backdrill
+# node_exporter textfile collector (evidence.metrics_dir). "-": skip if absent.
+ReadWritePaths=-/var/lib/node_exporter/textfile_collector
+# Scratch: with scratch_dir unset, restores land in the private /tmp below.
+# If /tmp is a small tmpfs, set scratch_dir = "/var/tmp" (also private here,
+# disk-backed) or a dedicated directory, and add that directory here, e.g.
+#ReadWritePaths=/srv/backdrill-scratch
+PrivateTmp=yes
+ProtectHome=read-only
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# AF_NETLINK: PAM audit logging in runuser and some resolvers.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Not set on purpose:
+#   MemoryDenyWriteExecute=  breaks Postgres JIT (llvmjit) where installed.
+#   RestrictSUIDSGID=        restic restore of setuid files would fail.
+# PrivateDevices=yes drops CAP_MKNOD: if your snapshots contain device nodes,
+# restrict the drill with `include` or turn PrivateDevices= off.
+#   CapabilityBoundingSet=   restic restore + runuser need CAP_CHOWN,
+#                            CAP_FOWNER, CAP_DAC_OVERRIDE, CAP_SETUID,
+#                            CAP_SETGID, CAP_KILL, ...; tighten only after
+#                            testing with your snapshots.

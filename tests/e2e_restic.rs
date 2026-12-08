@@ -274,3 +274,119 @@ queries = [{{ sql = "select count(*) from orders", expect = "{expect}" }}]
     bd().args(["run", "-c"]).arg(cfg_for(">= 5000")).assert().code(1).stdout(contains("expected >= 5000"));
     assert_eq!(std::fs::read_dir(tmp.path().join("scratch")).unwrap().count(), 0);
 }
+
+#[test]
+fn doctor_preflight() {
+    if !have_restic() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("README.txt"), "hello\n".repeat(100)).unwrap();
+    restic(&repo, &["init"]);
+    restic(&repo, &["backup", data.to_str().unwrap()]);
+
+    // Missing key: a hard failure, exit 1.
+    let cfg = write_policy(tmp.path(), &repo, &data);
+    bd().args(["doctor", "-c"]).arg(&cfg).assert().code(1).stdout(contains("[FAIL] global: signing key"));
+
+    bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
+    // A local repo we own is writable: a warning, not a failure...
+    bd().args(["doctor", "-c"])
+        .arg(&cfg)
+        .assert()
+        .success()
+        .stdout(contains("can WRITE to the repository"))
+        .stdout(contains("full restore needs about"))
+        .stdout(contains("snapshot(s); newest"));
+    // ...unless --strict.
+    bd().args(["doctor", "--strict", "-c"]).arg(&cfg).assert().code(1);
+
+    // Simulate read-only storage: a restic wrapper that refuses to write locks.
+    let wrapper = tmp.path().join("ro-restic");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\ncase \" $* \" in *\" --no-lock \"*|*\" version \"*) exec restic \"$@\";; esac\n\
+         echo 'Fatal: unable to create lock in backend: open locks/x: permission denied' >&2; exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let policy = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("type = \"restic\"\n", &format!("type = \"restic\"\nbinary = \"{}\"\n", wrapper.display()))
+        .replace(
+            "[[asset]]",
+            &format!("[evidence.anchor]\ndir = \"{}\"\n\n[[asset]]", tmp.path().join("anchors").display()),
+        );
+    std::fs::write(&cfg, policy).unwrap();
+    bd().args(["doctor", "--strict", "-c"]).arg(&cfg).assert().success().stdout(contains("credentials are read-only"));
+    // And a real drill still works with read-only storage (thanks to --no-lock).
+    bd().args(["run", "-c"]).arg(&cfg).assert().stdout(contains("restored"));
+}
+
+#[test]
+fn anchors_catch_deleted_runs() {
+    if !have_restic() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("README.txt"), "hello\n".repeat(100)).unwrap();
+    for i in 0..5 {
+        std::fs::write(data.join(format!("f{i}.txt")), "x\n".repeat(300)).unwrap();
+    }
+    bd().arg("canary").arg(data.join(".canary")).assert().success();
+    restic(&repo, &["init"]);
+    restic(&repo, &["backup", data.to_str().unwrap()]);
+    bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
+    let cfg = write_policy(tmp.path(), &repo, &data);
+    let anchors = tmp.path().join("anchors");
+    let p = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("[[asset]]", &format!("[evidence.anchor]\ndir = \"{}\"\n\n[[asset]]", anchors.display()));
+    std::fs::write(&cfg, p).unwrap();
+
+    bd().args(["run", "-c"]).arg(&cfg).assert().success().stdout(contains("anchored seq 1"));
+    // A failing run (simulated: wrong password), also anchored.
+    bd().env("E2E_RESTIC_PASSWORD", "wrong")
+        .args(["run", "-c"])
+        .arg(&cfg)
+        .assert()
+        .code(1)
+        .stdout(contains("anchored seq 2"));
+    bd().args(["status", "-c"]).arg(&cfg).assert().code(1).stdout(contains("latest drill failed"));
+
+    // Someone deletes the failed run to make the dashboard green again.
+    let pubkey = tmp.path().join("runner.pub");
+    let ev = tmp.path().join("evidence");
+    let mut runs = ledger_entries(&ev.join("files"));
+    runs.sort();
+    std::fs::remove_file(&runs[1]).unwrap();
+    // The chain alone cannot see it...
+    bd().args(["verify", "--pubkey"]).arg(&pubkey).arg("--ledger").arg(&ev).assert().success();
+    // ...the anchors can, and so can status.
+    bd().args(["verify", "--pubkey"])
+        .arg(&pubkey)
+        .arg("--ledger")
+        .arg(&ev)
+        .arg("--anchors")
+        .arg(&anchors)
+        .assert()
+        .code(1)
+        .stdout(contains("runs were deleted"));
+    bd().args(["status", "-c"]).arg(&cfg).assert().code(1).stdout(contains("runs were deleted"));
+
+    // Deleting the whole ledger is caught too.
+    std::fs::remove_dir_all(ev.join("files")).unwrap();
+    bd().args(["verify", "--pubkey"])
+        .arg(&pubkey)
+        .arg("--ledger")
+        .arg(&ev)
+        .arg("--anchors")
+        .arg(&anchors)
+        .assert()
+        .code(1)
+        .stdout(contains("FAIL files"));
+}

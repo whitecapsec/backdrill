@@ -1,0 +1,7 @@
+# BuildKit reads <Dockerfile>.dockerignore next to the Dockerfile.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!examples/
+!LICENSE
