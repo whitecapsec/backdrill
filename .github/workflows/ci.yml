@@ -34,11 +34,17 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Install restic
-        run: sudo apt-get update && sudo apt-get install -y restic
+      - name: Install backup engines
+        run: |
+          sudo apt-get update && sudo apt-get install -y restic borgbackup
+          # Kopia has no apt package here; build the pinned release from source.
+          go install github.com/kopia/kopia@v0.23.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       # Run as root so the Postgres check can drop privileges with runuser,
       # exactly as it does on a real backup host.
       - run: cargo build --tests
-      - run: sudo -E env "PATH=$PATH" cargo test
+      # BACKDRILL_REQUIRE_ENGINES turns a missing engine into a failure, so
+      # the engine tests cannot pass by skipping.
+      - run: sudo -E env "PATH=$PATH" BACKDRILL_REQUIRE_ENGINES=1 cargo test

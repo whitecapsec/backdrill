@@ -4,8 +4,8 @@ From download to a scheduled, alerting restore drill in about ten minutes.
 Linux hosts use the static binary plus a systemd timer; clusters use the
 Kubernetes CronJob in [`deploy/kubernetes/`](../deploy/kubernetes).
 
-You need `restic` on the drill host, read-only credentials for the backup
-repository, and its password. For `postgres` checks you also need the
+You need the engine your backups use on the drill host (`restic`, `borg` 1.x,
+or `kopia`), read-only credentials for the backup repository, and its password. For `postgres` checks you also need the
 Postgres server binaries (same major version as the dumps, or newer) and to
 run backdrill as root.
 
@@ -48,8 +48,21 @@ sudo install -m 0755 "backdrill-${VERSION}-${TARGET}/backdrill" /usr/local/bin/b
 ```
 
 ```bash
-sudo apt-get install -y restic
+sudo apt-get install -y restic      # or: borgbackup (1.x)
 ```
+
+Kopia is not in the Debian archive: install a release from
+https://kopia.io/docs/installation/ and check `kopia --version`. Then connect
+the drill host read-only, once, as the runner user:
+
+```bash
+KOPIA_PASSWORD='...' kopia repository connect s3 --bucket=acme-backups --prefix=orders/ --readonly
+```
+
+Kopia writes the connection to a config file; point the policy's
+`config_file` at it (the file is named in kopia's connect output). Connect with `--readonly` only:
+backdrill cannot test storage credentials without writing, so it trusts the
+connection flag.
 
 ```bash
 sudo install -d -m 0700 /etc/backdrill

@@ -5,12 +5,14 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::Source;
 
+pub mod borg;
+pub mod kopia;
 pub mod restic;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,6 +39,9 @@ pub struct RestoreStats {
 pub enum WriteProbe {
     /// A write was refused: the credentials look read-only.
     ReadOnly(String),
+    /// The engine's client was connected read-only. It refuses writes itself,
+    /// but the storage credentials behind it were not tested.
+    ClientReadOnly(String),
     /// A harmless write (e.g. a lock file) succeeded.
     Writable,
     /// The backend cannot tell.
@@ -64,12 +69,54 @@ pub trait Backend {
     fn restore_size(&self, _snap: &Snapshot) -> Result<Option<u64>> {
         Ok(None)
     }
+    /// Name of the in-toto digest algorithm that `Snapshot::id` is. Only
+    /// `sha256` when the engine's ID really is a SHA-256 of the snapshot
+    /// object (restic). Other engines use their own IDs, which an outside
+    /// verifier cannot recompute, so the name says which scheme it is.
+    fn id_digest(&self) -> &'static str {
+        "sha256"
+    }
 }
 
 pub fn from_source(src: &Source) -> Box<dyn Backend> {
     match src {
         Source::Restic(r) => Box::new(restic::Restic::new(r.clone())),
+        Source::Kopia(k) => Box::new(kopia::Kopia::new(k.clone())),
+        Source::Borg(b) => Box::new(borg::Borg::new(b.clone())),
     }
+}
+
+/// Decide whether a failed, locking read-only command means "credentials
+/// cannot write" (`ReadOnly`), "the failure is something else" (`Unknown`).
+/// Shared by engines whose read commands take a lock file.
+pub fn classify_lock_failure(stderr: &str) -> WriteProbe {
+    let tail = stderr.trim().lines().last().unwrap_or("").to_string();
+    let l = stderr.to_ascii_lowercase();
+    let refused = ["permission denied", "access denied", "accessdenied", "read-only", "forbidden", "403"];
+    if l.contains("lock") && refused.iter().any(|r| l.contains(r)) {
+        WriteProbe::ReadOnly(tail)
+    } else {
+        WriteProbe::Unknown(tail)
+    }
+}
+
+/// Snapshot IDs are interpolated into engine arguments, so accept only hex
+/// of a plausible length. A leading `-` or a path separator is refused.
+pub fn check_hex_id(id: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Read a password from an environment variable or a file (trailing newline
+/// removed). Returns `None` when neither is configured.
+pub fn read_secret(env: Option<&str>, file: Option<&Path>) -> Result<Option<String>> {
+    if let Some(var) = env {
+        return std::env::var(var).with_context(|| format!("password_env {var} is not set")).map(Some);
+    }
+    if let Some(f) = file {
+        let s = std::fs::read_to_string(f).with_context(|| format!("reading password_file {}", f.display()))?;
+        return Ok(Some(s.trim_end_matches(['\n', '\r']).to_string()));
+    }
+    Ok(None)
 }
 
 /// Make a repository location safe to log and sign.
