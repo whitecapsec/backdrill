@@ -9,6 +9,7 @@ pub mod anchor;
 pub mod attest;
 pub mod backend;
 pub mod checks;
+pub mod cleanpoint;
 pub mod doctor;
 pub mod drill;
 pub mod evidence;

@@ -34,6 +34,21 @@ pub struct RestoreStats {
     pub bytes: u64,
 }
 
+/// One regular file in a snapshot, as the engine lists it (no data read).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileMeta {
+    /// Absolute path, as it was on the backed-up host.
+    pub path: String,
+    pub size: u64,
+    /// Modification time as the engine prints it. Only compared for
+    /// equality with the same engine's listing of another snapshot.
+    pub mtime: String,
+    /// Content identifier, when the engine lists one (kopia's object ID).
+    /// Two equal identifiers mean equal content.
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
 /// Outcome of asking whether the drill's storage credentials can write.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WriteProbe {
@@ -68,6 +83,26 @@ pub trait Backend {
     /// Bytes a full restore of `snap` would write, if the backend knows.
     fn restore_size(&self, _snap: &Snapshot) -> Result<Option<u64>> {
         Ok(None)
+    }
+    /// Every regular file in `snap`, from the engine's metadata (no data is
+    /// restored). Used by clean-point detection.
+    fn list_files(&self, _snap: &Snapshot) -> Result<Vec<FileMeta>> {
+        anyhow::bail!("listing files is not supported for {} repositories", self.kind())
+    }
+    /// Restore exactly these absolute file paths (literal paths, not
+    /// patterns) from `snap` into `target`, in the usual layout.
+    fn restore_files(
+        &self,
+        snap: &Snapshot,
+        target: &Path,
+        paths: &[String],
+        timeout: Duration,
+    ) -> Result<RestoreStats> {
+        // No paths must not mean "everything".
+        if paths.is_empty() {
+            return Ok(RestoreStats::default());
+        }
+        self.restore(snap, target, paths, timeout)
     }
     /// Name of the in-toto digest algorithm that `Snapshot::id` is. Only
     /// `sha256` when the engine's ID really is a SHA-256 of the snapshot

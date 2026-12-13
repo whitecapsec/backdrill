@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
-use super::{check_hex_id, read_secret, Backend, RestoreStats, Snapshot, WriteProbe};
+use super::{check_hex_id, read_secret, Backend, FileMeta, RestoreStats, Snapshot, WriteProbe};
 use crate::exec;
 use crate::policy::KopiaSource;
 
@@ -122,6 +122,38 @@ fn parse_snapshots(json: &[u8], host: Option<&str>, tags: &[String], paths: &[St
     Ok(out)
 }
 
+/// Regular files from `kopia ls -l -r <snapshot>`, whose lines are
+/// `MODE SIZE DATE TIME ZONE OBJECT-ID  NAME` with `NAME` relative to the
+/// snapshot source. The object ID is content-addressed, so it becomes the
+/// file's content identifier.
+fn parse_ls(out: &[u8], source: &str) -> Result<Vec<FileMeta>> {
+    let text = std::str::from_utf8(out).context("kopia ls printed non-UTF-8 output")?;
+    let mut files = Vec::new();
+    for line in text.lines().filter(|l| l.starts_with('-')) {
+        let mut rest = line;
+        let mut fields = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let t = rest.trim_start();
+            let end = t.find(char::is_whitespace).with_context(|| format!("unexpected kopia ls line {line:?}"))?;
+            fields.push(&t[..end]);
+            rest = &t[end..];
+        }
+        // Object IDs are padded to a column; the name follows the padding.
+        let name = rest.trim_start_matches(' ');
+        if name.is_empty() {
+            bail!("unexpected kopia ls line {line:?}");
+        }
+        let size = fields[1].parse().with_context(|| format!("bad size in kopia ls line {line:?}"))?;
+        files.push(FileMeta {
+            path: format!("{}/{name}", source.trim_end_matches('/')),
+            size,
+            mtime: format!("{} {} {}", fields[2], fields[3], fields[4]),
+            content: Some(fields[5].to_string()),
+        });
+    }
+    Ok(files)
+}
+
 /// Kopia restore targets for one snapshot. Each is `(kopia object path,
 /// location under the restore target)`.
 fn restore_roots(snap: &Snapshot, include: &[String]) -> Result<Vec<(String, PathBuf)>> {
@@ -171,6 +203,13 @@ impl Backend for Kopia {
         c.args(["snapshot", "list", "--json", "--all"]);
         let out = exec::run_ok(&mut c, Some(Duration::from_secs(600)))?;
         parse_snapshots(&out.stdout, self.cfg.host.as_deref(), &self.cfg.tags, &self.cfg.paths)
+    }
+
+    fn list_files(&self, snap: &Snapshot) -> Result<Vec<FileMeta>> {
+        let mut c = self.command()?;
+        c.args(["ls", "-l", "-r"]).arg(&snap.id);
+        let out = exec::run_ok(&mut c, Some(Duration::from_secs(3600)))?;
+        parse_ls(&out.stdout, Kopia::source_of(snap)?)
     }
 
     fn restore(&self, snap: &Snapshot, target: &Path, include: &[String], timeout: Duration) -> Result<RestoreStats> {
@@ -228,6 +267,22 @@ impl Backend for Kopia {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ls_lines_become_files_with_content_ids() {
+        let out = b"drwx------            6 2026-12-13 10:27:09 UTC keb3c1b1620138e78375eff6fe4d37177  sub/
+-rw-------            6 2026-12-13 10:27:09 UTC 8beea0f977e63794773764d30558a74d   sub/b c.txt
+-rw-------         1234 2026-12-13 10:27:09 UTC Ix70f954d4e5fac045993f92c0fcf985ea a.txt
+";
+        let f = parse_ls(out, "/srv/data/").unwrap();
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].path, "/srv/data/sub/b c.txt");
+        assert_eq!(f[0].content.as_deref(), Some("8beea0f977e63794773764d30558a74d"));
+        assert_eq!(f[1].path, "/srv/data/a.txt");
+        assert_eq!(f[1].size, 1234);
+        assert_eq!(f[1].mtime, "2026-12-13 10:27:09 UTC");
+        assert!(parse_ls(b"-rw------- 6 2026-12-13\n", "/s").is_err());
+    }
 
     const LIST: &[u8] = br#"[
       {"id":"a064c7ad2691af14c82fa9b37f94c09f","source":{"host":"db-1","userName":"root","path":"/var/backups/orders"},

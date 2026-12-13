@@ -216,10 +216,7 @@ fn drill_one(asset: &Asset, backend: &dyn Backend, p: &select::Picked, scratch_b
         rto_met: None,
         passed: false,
     };
-    // Restored data may be sensitive: force 0700. tempfile applies no mode of
-    // its own (the default is 0777 & umask, typically world-readable 0755).
-    let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
-    let scratch = match tempfile::Builder::new().prefix("backdrill-").permissions(private).tempdir_in(scratch_base) {
+    let scratch = match private_tempdir(scratch_base) {
         Ok(s) => s,
         Err(e) => {
             drill.restore.error = Some(format!("creating scratch dir: {e}"));
@@ -263,10 +260,18 @@ fn drill_one(asset: &Asset, backend: &dyn Backend, p: &select::Picked, scratch_b
     drill
 }
 
+/// A fresh scratch directory for restored data, mode 0700: restored data
+/// may be sensitive, and tempfile applies no mode of its own (the default is
+/// 0777 & umask, typically world-readable 0755).
+pub(crate) fn private_tempdir(base: &Path) -> std::io::Result<tempfile::TempDir> {
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    tempfile::Builder::new().prefix("backdrill-").permissions(private).tempdir_in(base)
+}
+
 /// Delete a drill's scratch dir. Restored directories can be read-only
 /// (restic restores modes such as 0555), which makes deletion fail for a
 /// non-root runner, so make every directory owner-writable first.
-fn cleanup(scratch: tempfile::TempDir) {
+pub(crate) fn cleanup(scratch: tempfile::TempDir) {
     use std::os::unix::fs::PermissionsExt;
     for e in walkdir::WalkDir::new(scratch.path()).follow_links(false).into_iter().flatten() {
         if e.file_type().is_dir() {

@@ -19,7 +19,8 @@ use chrono::{NaiveDateTime, TimeZone, Utc};
 use serde::Deserialize;
 
 use super::{
-    check_hex_id, classify_lock_failure, read_secret, redact_location, Backend, RestoreStats, Snapshot, WriteProbe,
+    check_hex_id, classify_lock_failure, read_secret, redact_location, Backend, FileMeta, RestoreStats, Snapshot,
+    WriteProbe,
 };
 use crate::exec;
 use crate::policy::BorgSource;
@@ -154,6 +155,30 @@ fn build_snapshots(
     Ok(out)
 }
 
+#[derive(Deserialize)]
+struct ItemLine {
+    #[serde(rename = "type")]
+    kind: String,
+    path: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    mtime: String,
+}
+
+/// Regular files from `borg list --json-lines repo::archive`. Archive paths
+/// have no leading `/`; it is put back so paths are absolute.
+fn parse_items(out: &[u8]) -> Result<Vec<FileMeta>> {
+    let mut files = Vec::new();
+    for line in out.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)) {
+        let i: ItemLine = serde_json::from_slice(line).context("parsing `borg list --json-lines`")?;
+        if i.kind == "-" {
+            files.push(FileMeta { path: format!("/{}", i.path), size: i.size, mtime: i.mtime, content: None });
+        }
+    }
+    Ok(files)
+}
+
 /// Archive-relative paths for an extract: absolute paths lose their `/`.
 fn extract_args(include: &[String]) -> Result<Vec<String>> {
     include
@@ -228,6 +253,14 @@ impl Backend for Borg {
         })
     }
 
+    fn list_files(&self, snap: &Snapshot) -> Result<Vec<FileMeta>> {
+        let name = self.name_of(&snap.id)?;
+        let mut c = self.command()?;
+        c.args(["list", "--json-lines"]).arg(format!("{}::{}", self.cfg.repository, name));
+        let out = exec::run_ok(&mut c, Some(Duration::from_secs(3600)))?;
+        parse_items(&out.stdout)
+    }
+
     fn restore_size(&self, snap: &Snapshot) -> Result<Option<u64>> {
         let name = self.name_of(&snap.id)?;
         let mut c = self.command()?;
@@ -296,6 +329,18 @@ mod tests {
             let bypass = c.get_args().any(|a| a == "--bypass-lock");
             assert_eq!(bypass, !lock, "lock={lock}");
         }
+    }
+
+    #[test]
+    fn items_keep_regular_files_with_absolute_paths() {
+        let out = br#"{"type": "d", "mode": "drwx------", "path": "src", "size": 0, "mtime": "2026-12-13T10:27:09.949399"}
+{"type": "-", "mode": "-rw-------", "path": "src/sub/b c.txt", "healthy": true, "size": 6, "mtime": "2026-12-13T10:27:09.949399"}
+{"type": "l", "mode": "lrwxrwxrwx", "path": "src/l", "size": 0, "mtime": "2026-12-13T10:27:09.949399"}
+"#;
+        let f = parse_items(out).unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].path, "/src/sub/b c.txt");
+        assert_eq!(f[0].size, 6);
     }
 
     #[test]

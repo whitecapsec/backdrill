@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use super::{classify_lock_failure, redact_location, Backend, RestoreStats, Snapshot, WriteProbe};
+use super::{classify_lock_failure, redact_location, Backend, FileMeta, RestoreStats, Snapshot, WriteProbe};
 use crate::exec;
 use crate::policy::ResticSource;
 
@@ -76,6 +76,49 @@ impl Restic {
 #[derive(Deserialize)]
 struct RestoreSize {
     total_size: u64,
+}
+
+#[derive(Deserialize)]
+struct LsNode {
+    #[serde(default)]
+    struct_type: Option<String>,
+    #[serde(default)]
+    message_type: Option<String>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    mtime: Option<String>,
+}
+
+/// Regular files from `restic ls --json` (one JSON object per line).
+fn parse_ls(out: &[u8]) -> Result<Vec<FileMeta>> {
+    let mut files = Vec::new();
+    for line in out.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)) {
+        let n: LsNode = serde_json::from_slice(line).context("parsing `restic ls --json`")?;
+        let node = n.struct_type.as_deref() == Some("node") || n.message_type.as_deref() == Some("node");
+        if !node || n.kind.as_deref() != Some("file") {
+            continue;
+        }
+        let path = n.path.context("restic ls: file node without a path")?;
+        files.push(FileMeta { path, size: n.size.unwrap_or(0), mtime: n.mtime.unwrap_or_default(), content: None });
+    }
+    Ok(files)
+}
+
+/// Escape a literal path for restic's `--include` glob syntax.
+fn glob_escape(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub fn parse_snapshots(json: &[u8]) -> Result<Vec<Snapshot>> {
@@ -160,6 +203,27 @@ impl Backend for Restic {
         "sha256"
     }
 
+    fn list_files(&self, snap: &Snapshot) -> Result<Vec<FileMeta>> {
+        let mut c = self.command()?;
+        c.args(["ls", "--json"]).arg(&snap.id);
+        let out = exec::run_ok(&mut c, Some(Duration::from_secs(3600)))?;
+        parse_ls(&out.stdout)
+    }
+
+    fn restore_files(
+        &self,
+        snap: &Snapshot,
+        target: &Path,
+        paths: &[String],
+        timeout: Duration,
+    ) -> Result<RestoreStats> {
+        if paths.is_empty() {
+            return Ok(RestoreStats::default());
+        }
+        let patterns: Vec<String> = paths.iter().map(|p| glob_escape(p)).collect();
+        self.restore(snap, target, &patterns, timeout)
+    }
+
     fn restore_size(&self, snap: &Snapshot) -> Result<Option<u64>> {
         let mut c = self.command()?;
         c.args(["stats", "--mode", "restore-size", "--json"]).arg(&snap.id);
@@ -172,6 +236,34 @@ impl Backend for Restic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ls_keeps_regular_files() {
+        let out = br#"{"time":"2026-12-13T10:27:12Z","paths":["/d"],"id":"85","struct_type":"snapshot"}
+{"name":"d","type":"dir","path":"/d","mtime":"2026-12-13T10:27:11Z","struct_type":"node"}
+{"name":"a.txt","type":"file","path":"/d/a.txt","size":6,"mtime":"2026-12-13T10:27:09.949399523Z","struct_type":"node"}
+{"name":"l","type":"symlink","path":"/d/l","mtime":"2026-12-13T10:27:09Z","struct_type":"node"}
+{"name":"b","type":"file","path":"/d/b","size":0,"mtime":"2026-12-13T10:27:09Z","message_type":"node"}
+"#;
+        let f = parse_ls(out).unwrap();
+        assert_eq!(f.len(), 2);
+        assert_eq!(
+            f[0],
+            FileMeta {
+                path: "/d/a.txt".into(),
+                size: 6,
+                mtime: "2026-12-13T10:27:09.949399523Z".into(),
+                content: None
+            }
+        );
+        assert_eq!(f[1].path, "/d/b");
+    }
+
+    #[test]
+    fn include_paths_are_escaped() {
+        assert_eq!(glob_escape("/d/w[1]/f*?.txt"), r"/d/w\[1\]/f\*\?.txt");
+        assert_eq!(glob_escape(r"/d/a\b"), r"/d/a\\b");
+    }
 
     #[test]
     fn parses_restic_json() {
