@@ -92,9 +92,24 @@ anchor store (add `--rekor-key` and `--rekor-origin` to check Rekor receipts):
 backdrill verify --pubkey runner.pub --ledger /var/lib/backdrill/evidence --anchors ./anchors
 ```
 
-Exit codes: `0` all good; `1` a drill failed, an asset is not compliant, or
-evidence does not verify (`run`, `status`, `report`, `verify`); `2` usage or
-configuration error. Runs of the same asset never overlap: a second run
+During a ransomware incident, find the newest snapshot taken before the
+encryption started (the clean point) instead of guessing:
+
+```bash
+backdrill cleanpoint -c /etc/backdrill/backdrill.toml --asset orders
+```
+
+It compares consecutive snapshots' file listings (ransom notes, mass renames
+to one new extension, churn spikes, mass deletions) and restores a sample of
+changed files from both sides to see whether readable content turned into
+random bytes. It reports the onset, the clean point and the tainted
+snapshots; `--json` for tooling. It is a heuristic that narrows the search,
+not a verdict; see [the install guide](docs/install.md#8-incident-response-finding-a-clean-point).
+
+Exit codes: `0` all good; `1` a drill failed, an asset is not compliant,
+evidence does not verify, or `cleanpoint` found a suspicious change (`run`,
+`status`, `report`, `verify`, `cleanpoint`); `2` usage or configuration
+error. Runs of the same asset never overlap: a second run
 fails fast while the first holds the asset's ledger lock.
 
 ## Metrics

@@ -98,6 +98,29 @@ enum Cmd {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Find the newest snapshot taken before a ransomware-like change (the
+    /// clean point). Compares consecutive snapshots' file listings and samples
+    /// changed files' content. Exit 1 if anything looks suspicious.
+    Cleanpoint {
+        #[arg(short, long, default_value = "backdrill.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        asset: String,
+        /// Examine at most this many of the newest snapshots.
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        /// Changed files to restore and measure per snapshot pair (0: listings only).
+        #[arg(long, default_value_t = 20)]
+        samples: usize,
+        /// Entropy (bits/byte) at or above which content counts as encrypted.
+        #[arg(long, default_value_t = 7.5)]
+        threshold_bits: f64,
+        /// Timeout for each sample restore.
+        #[arg(long, default_value = "1h", value_parser = humantime::parse_duration)]
+        timeout: Duration,
+        #[arg(long)]
+        json: bool,
+    },
     /// Write a canary file (RFC 3339 timestamp). Run right before each backup.
     Canary { path: PathBuf },
 }
@@ -314,6 +337,23 @@ fn real_main() -> Result<ExitCode> {
             // or its evidence does not verify, so CI can gate on the report.
             let ok = status::evaluate(&policy, &keys, now).iter().all(|s| s.compliant);
             Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
+        }
+        Cmd::Cleanpoint { config, asset, limit, samples, threshold_bits, timeout, json } => {
+            use backdrill::cleanpoint;
+            let policy = Policy::load(&config)?;
+            let a = policy.asset(&asset).with_context(|| format!("unknown asset {asset:?}"))?;
+            let scratch = policy.evidence.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
+            std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
+            let opts = cleanpoint::Options { limit, samples, threshold_bits, timeout, scratch };
+            cleanpoint::check_options(&opts)?;
+            let backend = backdrill::backend::from_source(&a.source);
+            let r = cleanpoint::run(&a.name, backend.as_ref(), &opts)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                print!("{}", cleanpoint::render_text(&r));
+            }
+            Ok(if r.suspicious() { ExitCode::from(1) } else { ExitCode::SUCCESS })
         }
         Cmd::Canary { path } => {
             let tmp = path.with_extension("backdrill-tmp");

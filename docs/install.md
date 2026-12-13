@@ -290,6 +290,75 @@ Also alert if the metrics go stale (the timer stopped running), e.g.
 `absent(backdrill_last_run_success)` or node_exporter's
 `node_textfile_mtime_seconds`.
 
+## 8. Incident response: finding a clean point
+
+When a host has been hit by ransomware, the newest snapshot is often already
+encrypted, and so may be the last few. `backdrill cleanpoint` finds the
+newest snapshot taken before the change began:
+
+```bash
+sudo backdrill cleanpoint -c /etc/backdrill/backdrill.toml --asset orders
+```
+
+```text
+asset orders: 6 snapshot(s) examined
+  2026-12-09 03:00  422fb85fffb5  baseline
+  2026-12-10 03:00  b297c8b56a64  +0 ~1 -0 of 31  clean
+  2026-12-11 03:00  3db50fbfc869  +0 ~1 -0 of 31  clean
+  2026-12-12 03:00  f4b9938bd216  +0 ~1 -0 of 31  clean
+  2026-12-13 03:00  57e722d729a5  +32 ~0 -30 of 31  SUSPICIOUS
+      ! ransom-note-like file "README_DECRYPT.txt" added in 2 place(s) (...)
+      ! 30 file(s) renamed to *.enc_x (...)
+      ! 20/20 sampled changed files turned high-entropy (...)
+  2026-12-14 03:00  cb97afc0cd85  +0 ~0 -0 of 33  clean
+onset:       57e722d729a5…
+clean point: f4b9938bd216…
+tainted:     2 snapshot(s) from the onset on
+```
+
+How it decides, for each pair of consecutive snapshots:
+
+- **From the listings** (metadata only, nothing restored): files added,
+  modified and removed. Strong signals: the same ransom-note-like file name
+  added in two or more places; many files renamed to one new extension
+  (`a.doc` → `a.doc.locked`), or replaced by files with an extension the
+  snapshot never had. Weak signals: the share of files rewritten in place
+  jumps far above the series' own median; more than half the files deleted.
+- **From content**: up to `--samples` (default 20) changed files that were
+  readable before are restored from both snapshots. Files that went from
+  normal text to at least `--threshold-bits` (default 7.5 bits/byte) of
+  entropy are a strong signal. Formats that are compressed by design (zip,
+  jpg, …) are not sampled.
+
+One strong or two weak signals make a snapshot suspicious. The **onset** is
+the earliest suspicious snapshot, the **clean point** the one before it, and
+every snapshot from the onset on is **tainted**, even when it looks calm: an
+unchanged snapshot after the attack still holds the encrypted files.
+
+Things to know:
+
+- Only one series is compared: snapshots with the same host and paths as the
+  newest one. Narrow the asset's source filters (`host`, `paths`, `tags`) if
+  the repository holds several.
+- `--limit` (default 30) bounds how far back it looks. The oldest snapshot
+  examined is the baseline and is never judged itself. If the onset is the
+  first transition, raise `--limit` to be sure the attack did not start
+  earlier.
+- It uses the same read-only access as drills (`--no-lock` for restic,
+  `--bypass-lock` for borg when configured). Listings cost one engine call
+  per snapshot. Content samples restore a handful of files into
+  `scratch_dir` (mode 0700) and delete them afterwards. `--samples 0`
+  judges on listings alone.
+- Kopia lists content IDs, so it sees content changes even when size and
+  time are unchanged; restic and borg compare size and modification time.
+- It is a heuristic. It catches typical encryption and rename patterns, not
+  slow or partial tampering (e.g. a database whose rows were altered).
+  Restore the clean point with your engine (`restic restore <id>`,
+  `kopia restore <id>`, `borg extract`) and check it before trusting it.
+
+Exit code `1` means a suspicious change was found; `--json` prints the full
+report for incident tooling.
+
 ## Kubernetes
 
 Manifests are in [`deploy/kubernetes/`](../deploy/kubernetes): namespace,
