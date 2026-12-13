@@ -35,11 +35,22 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install backup engines
+        env:
+          KOPIA_VERSION: 0.23.1
+          # From the release's checksums.txt.
+          KOPIA_SHA256: 416d0f84a3dbb321a8b2d8f0997b1a0a6e915babe79ee76fa6e4d2bd1e1c5178
         run: |
+          set -euo pipefail
           sudo apt-get update && sudo apt-get install -y restic borgbackup
-          # Kopia has no apt package here; build the pinned release from source.
-          go install github.com/kopia/kopia@v0.23.1
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          # Kopia has no apt package here: install the pinned release binary,
+          # checked against a pinned SHA-256.
+          tarball="kopia-${KOPIA_VERSION}-linux-x64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/kopia/kopia/releases/download/v${KOPIA_VERSION}/${tarball}"
+          echo "${KOPIA_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/kopia-${KOPIA_VERSION}-linux-x64/kopia" /usr/local/bin/kopia
+          kopia --version
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       # Run as root so the Postgres check can drop privileges with runuser,

@@ -89,14 +89,32 @@ pub fn from_source(src: &Source) -> Box<dyn Backend> {
 /// Decide whether a failed, locking read-only command means "credentials
 /// cannot write" (`ReadOnly`), "the failure is something else" (`Unknown`).
 /// Shared by engines whose read commands take a lock file.
+///
+/// The reason is the stderr line that explains the failure, not simply the
+/// last line: borg ends a failure with a traceback and a platform dump.
 pub fn classify_lock_failure(stderr: &str) -> WriteProbe {
-    let tail = stderr.trim().lines().last().unwrap_or("").to_string();
-    let l = stderr.to_ascii_lowercase();
     let refused = ["permission denied", "access denied", "accessdenied", "read-only", "forbidden", "403"];
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let last = lines.last().copied().unwrap_or("").to_string();
+    let l = stderr.to_ascii_lowercase();
     if l.contains("lock") && refused.iter().any(|r| l.contains(r)) {
-        WriteProbe::ReadOnly(tail)
+        let why = lines
+            .iter()
+            .find(|line| {
+                let line = line.to_ascii_lowercase();
+                line.contains("lock") && refused.iter().any(|r| line.contains(r))
+            })
+            .map_or(last, |s| s.to_string());
+        WriteProbe::ReadOnly(why)
     } else {
-        WriteProbe::Unknown(tail)
+        let why = lines
+            .iter()
+            .find(|line| {
+                let line = line.to_ascii_lowercase();
+                ["error", "fatal", "failed"].iter().any(|k| line.contains(k))
+            })
+            .map_or(last, |s| s.to_string());
+        WriteProbe::Unknown(why)
     }
 }
 
@@ -164,6 +182,41 @@ pub fn redact_location(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shape of borg 1.2's stderr when it cannot create its lock file.
+    const BORG_LOCK_FAILED: &str = "\
+Failed to create/acquire the lock /r/lock.exclusive ([Errno 13] Permission denied: '/r/lock.exclusive.x.tmp').
+Traceback (most recent call last):
+  File \"/usr/lib/python3/dist-packages/borg/locking.py\", line 137, in acquire
+    raise LockFailed(self.path, str(err)) from None
+borg.locking.LockFailed: Failed to create/acquire the lock /r/lock.exclusive ([Errno 13] Permission denied).
+
+Platform: Linux host 6.1.0 #1 SMP x86_64
+Borg: 1.2.8  Python: CPython 3.12.3
+sys.argv: ['/usr/bin/borg', 'list', '--last', '1', '--short', '/r']
+SSH_ORIGINAL_COMMAND: None
+";
+
+    #[test]
+    fn lock_failure_reason_is_the_explaining_line() {
+        match classify_lock_failure(BORG_LOCK_FAILED) {
+            WriteProbe::ReadOnly(why) => {
+                assert!(why.starts_with("Failed to create/acquire the lock"), "{why}");
+            }
+            other => panic!("expected ReadOnly, got {other:?}"),
+        }
+        let other = "Repository /r does not exist.\nTraceback (most recent call last):\nborg.repository.Repository.\
+                     DoesNotExist: error\n\nSSH_ORIGINAL_COMMAND: None\n";
+        match classify_lock_failure(other) {
+            WriteProbe::Unknown(why) => assert!(!why.contains("SSH_ORIGINAL_COMMAND"), "{why}"),
+            p => panic!("expected Unknown, got {p:?}"),
+        }
+        // A one-line restic failure keeps that line.
+        match classify_lock_failure("Fatal: wrong password or no key found") {
+            WriteProbe::Unknown(why) => assert_eq!(why, "Fatal: wrong password or no key found"),
+            p => panic!("expected Unknown, got {p:?}"),
+        }
+    }
 
     #[test]
     fn redacts_everything_but_backend_and_host() {

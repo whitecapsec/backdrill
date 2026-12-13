@@ -119,6 +119,58 @@ fn keygen(path: &Path) {
     bd().args(["keygen", "--out"]).arg(path).assert().success();
 }
 
+/// Sample data plus a `keep/` subdirectory, for partial (`include`) drills.
+fn sample_data_with_subdir(data: &Path) {
+    sample_data(data);
+    std::fs::create_dir_all(data.join("keep")).unwrap();
+    for i in 0..3 {
+        std::fs::write(data.join(format!("keep/k{i}.txt")), format!("kept {i}\n").repeat(20)).unwrap();
+    }
+}
+
+/// A policy that restores only `data/keep` and checks that nothing else
+/// was restored.
+fn write_include_policy(dir: &Path, source: &str, data: &Path) -> PathBuf {
+    let policy = format!(
+        r#"
+[evidence]
+dir = "{ev}"
+signing_key = "{key}"
+scratch_dir = "{scratch}"
+
+[[asset]]
+name = "files"
+[asset.slo]
+rpo = "1h"
+rto = "5m"
+test_interval = "7d"
+[asset.source]
+{source}
+[asset.drill]
+pick = ["latest"]
+include = ["{keep}"]
+
+[[asset.check]]
+type = "exists"
+path = "{keep}/k0.txt"
+[[asset.check]]
+type = "size"
+min_files = 3
+[[asset.check]]
+type = "command"
+run = "test -s \"$BACKDRILL_RESTORE_DIR{keep}/k2.txt\" && test ! -e \"$BACKDRILL_RESTORE_DIR{readme}\""
+"#,
+        ev = dir.join("evidence").display(),
+        key = dir.join("runner.key").display(),
+        scratch = dir.join("scratch").display(),
+        keep = data.join("keep").display(),
+        readme = data.join("README.txt").display(),
+    );
+    let p = dir.join("include.toml");
+    std::fs::write(&p, policy).unwrap();
+    p
+}
+
 // ---------------------------------------------------------------- Borg
 
 fn have_borg() -> bool {
@@ -214,6 +266,34 @@ fn borg_wrong_passphrase_is_a_recorded_failure() {
         .assert()
         .success()
         .stdout(contains("verdict=Fail"));
+}
+
+#[test]
+fn borg_partial_include_restores_only_that_path() {
+    if !have_borg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    sample_data_with_subdir(&data);
+    let mut c = Command::new("borg");
+    c.env("BORG_PASSPHRASE", PW).args(["init", "--encryption=repokey-blake2"]).arg(&repo);
+    run_ok(&mut c);
+    borg(&["create", &format!("{}::files-1", repo.display()), data.to_str().unwrap()]);
+    keygen(&tmp.path().join("runner.key"));
+
+    let cfg = write_include_policy(
+        tmp.path(),
+        &format!("type = \"borg\"\nrepository = \"{}\"\npassword_env = \"E2E_ENGINE_PASSWORD\"", repo.display()),
+        &data,
+    );
+    bd().args(["run", "-c"])
+        .arg(&cfg)
+        .assert()
+        .success()
+        .stdout(contains("PASS files"))
+        .stdout(contains("restored 3 files"))
+        .stdout(contains("(Partial)"));
 }
 
 // ---------------------------------------------------------------- Kopia
@@ -334,4 +414,51 @@ fn kopia_wrong_password_is_a_recorded_failure() {
         .assert()
         .success()
         .stdout(contains("verdict=Fail"));
+}
+
+#[test]
+fn kopia_partial_include_restores_only_that_path() {
+    if !have_kopia() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, data) = (tmp.path().join("store"), tmp.path().join("data"));
+    sample_data_with_subdir(&data);
+    let dir = tmp.path();
+    let mut c = Command::new("kopia");
+    kopia_env(&mut c, dir);
+    c.args(["repository", "create", "filesystem", "--path"]).arg(&store);
+    run_ok(&mut c);
+    let mut c = Command::new("kopia");
+    kopia_env(&mut c, dir);
+    c.args(["snapshot", "create"]).arg(&data);
+    run_ok(&mut c);
+
+    let ro_config = dir.join("ro.config");
+    let mut c = Command::new("kopia");
+    c.env("KOPIA_PASSWORD", PW)
+        .env("KOPIA_CHECK_FOR_UPDATES", "false")
+        .env("KOPIA_CONFIG_PATH", &ro_config)
+        .env("KOPIA_CACHE_DIRECTORY", dir.join("ro-cache"))
+        .args(["repository", "connect", "filesystem", "--readonly", "--path"])
+        .arg(&store);
+    run_ok(&mut c);
+    keygen(&dir.join("runner.key"));
+
+    let cfg = write_include_policy(
+        dir,
+        &format!(
+            "type = \"kopia\"\nconfig_file = \"{}\"\ncache_dir = \"{}\"\npassword_env = \"E2E_ENGINE_PASSWORD\"",
+            ro_config.display(),
+            dir.join("runner-cache").display()
+        ),
+        &data,
+    );
+    bd().args(["run", "-c"])
+        .arg(&cfg)
+        .assert()
+        .success()
+        .stdout(contains("PASS files"))
+        .stdout(contains("restored 3 files"))
+        .stdout(contains("(Partial)"));
 }

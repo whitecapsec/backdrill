@@ -66,12 +66,18 @@ impl Borg {
     }
 
     fn command(&self) -> Result<Command> {
+        self.command_with_lock(!self.cfg.no_lock)
+    }
+
+    /// A borg command with the policy's passphrase source. `lock = false`
+    /// adds `--bypass-lock`; the write probe needs `lock = true`.
+    fn command_with_lock(&self, lock: bool) -> Result<Command> {
         let mut c = Command::new(self.binary());
         // Borg writes and reads naive local timestamps; pin the zone so the
         // parsed times are UTC wherever the runner happens to live.
         c.env("TZ", "UTC");
         // Global options go before the subcommand; callers append that.
-        if self.cfg.no_lock {
+        if !lock {
             c.arg("--bypass-lock");
         }
         let configured =
@@ -210,15 +216,9 @@ impl Backend for Borg {
     /// Without `--bypass-lock`, borg creates lock files in the repository;
     /// that only works with write access. Nothing else changes.
     fn probe_write(&self) -> Result<WriteProbe> {
-        // Built directly rather than through `command()`: this run must not
-        // carry `--bypass-lock`.
-        let mut c = Command::new(self.binary());
-        c.env("TZ", "UTC");
-        if let Some(pw) = read_secret(self.cfg.password_env.as_deref(), self.cfg.password_file.as_deref())? {
-            c.env("BORG_PASSPHRASE", pw);
-        } else if let Some(cmd) = &self.cfg.password_command {
-            c.env("BORG_PASSCOMMAND", cmd);
-        }
+        // This run must take the lock (no `--bypass-lock`), but it must use
+        // the same passphrase source as every other borg call.
+        let mut c = self.command_with_lock(true)?;
         c.args(["list", "--last", "1", "--short"]).arg(&self.cfg.repository);
         let out = exec::run(&mut c, Some(Duration::from_secs(300)))?;
         Ok(if out.status.success() {
@@ -275,6 +275,27 @@ mod tests {
         let archives =
             vec![ArchiveEntry { id: "--rsh=evil".into(), name: "x".into(), time: "2026-12-09T03:00:38".into() }];
         assert!(build_snapshots(archives, &HashMap::new(), None).is_err());
+    }
+
+    /// The write probe must use the policy's passphrase source too: inherited
+    /// BORG_PASSPHRASE would otherwise win over a configured password_command.
+    #[test]
+    fn probe_command_clears_inherited_passphrases() {
+        let cfg: BorgSource =
+            toml::from_str("repository = \"/r\"\npassword_command = \"cat /etc/backdrill/borg-pass\"").unwrap();
+        let b = Borg::new(cfg);
+        for lock in [true, false] {
+            let c = b.command_with_lock(lock).unwrap();
+            let envs: HashMap<String, Option<String>> = c
+                .get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+                .collect();
+            assert_eq!(envs.get("BORG_PASSPHRASE"), Some(&None), "lock={lock}");
+            assert_eq!(envs.get("BORG_PASSPHRASE_FD"), Some(&None), "lock={lock}");
+            assert_eq!(envs.get("BORG_PASSCOMMAND"), Some(&Some("cat /etc/backdrill/borg-pass".into())));
+            let bypass = c.get_args().any(|a| a == "--bypass-lock");
+            assert_eq!(bypass, !lock, "lock={lock}");
+        }
     }
 
     #[test]
