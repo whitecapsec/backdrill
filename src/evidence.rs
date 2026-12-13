@@ -41,6 +41,15 @@ pub struct DrillPredicate {
     pub chain: Chain,
 }
 
+impl DrillPredicate {
+    /// A run of one operator-chosen snapshot (`run --snapshot`). It is in the
+    /// chain like any run, but says nothing about the current backups, so it
+    /// does not count towards compliance either way.
+    pub fn pinned(&self) -> bool {
+        self.drills.iter().any(|d| d.pick == Pick::Pinned)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Verdict {

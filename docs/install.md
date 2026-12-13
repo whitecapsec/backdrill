@@ -178,13 +178,49 @@ backdrill verify --pubkey runner.pub --ledger /var/lib/backdrill/evidence \
 What a receipt proves: the log committed to exactly this run's anchor,
 signed by this runner, so rewriting the run later (even with a stolen key)
 is detectable by anyone holding the receipt or watching the log. What it does
-not prove: when (Rekor v2 entries carry no timestamp), and that no newer run
-existed. Rekor v2 has no search, so deleting the newest run *together with
+not prove on its own: when (Rekor v2 entries carry no timestamp; see trusted
+timestamps below), and that no newer run existed. Rekor v2 has no search, so deleting the newest run *together with
 its receipt* is caught only by a write-once `dir` anchor, by watching the
 log for the runner's key (for example with
 [rekor-monitor](https://github.com/sigstore/rekor-monitor)), or by alerting
 when `backdrill_anchor_rekor_log_index` goes backwards in your metrics
 history. `backdrill doctor` warns when Rekor is configured without `dir`.
+
+#### Trusted timestamps (RFC 3161)
+
+To also prove *when* each run was logged, add a timestamp authority. After
+logging, backdrill asks the TSA for an RFC 3161 token over the logged
+signature and stores it in the receipt. Only that SHA-256 hash is sent.
+
+```toml
+[evidence.anchor.rekor.tsa]
+url = "https://timestamp.sigstore.dev/api/v1/timestamp"
+cert_chain = "/etc/backdrill/tsa-chain.pem"   # pinned chain, PEM, leaf first, root last
+```
+
+Pin the chain rather than trusting whatever a token carries. For Sigstore's
+public TSA, take it from the trusted root's `timestampAuthorities`, or once
+from `https://timestamp.sigstore.dev/api/v1/timestamp/certchain` and check it
+against the trusted root. Any RFC 3161 TSA works (ECDSA P-256/P-384, RSA or
+Ed25519 signers).
+
+backdrill checks each token offline against the pinned chain: the TSA's
+signature, the signed attributes, that it covers this receipt's signature,
+the leaf's `timeStamping` usage, the chain's signatures, and that the time
+lies within each certificate's validity. Revocation is not checked. Later
+runs may not carry earlier times. If the TSA is unreachable, the receipt is
+still kept without a token and the run fails, so you hear about it.
+
+```bash
+backdrill verify --pubkey runner.pub --ledger /var/lib/backdrill/evidence \
+  --rekor-key rekor-log.pub --rekor-origin log2025-1.rekor.sigstore.dev \
+  --tsa-chain tsa-chain.pem
+```
+
+`verify` prints how many receipts are timestamped and the newest trusted
+time; `status` and `report` check tokens when the policy configures a TSA.
+Tokens are standard, so a third party can also check one with
+`openssl ts -verify -token_in -in token.der -data signature.bin -CAfile root.pem -untrusted tsa-and-intermediates.pem`.
 
 ## 5. Validate and pre-flight
 
@@ -294,7 +330,16 @@ Also alert if the metrics go stale (the timer stopped running), e.g.
 
 When a host has been hit by ransomware, the newest snapshot is often already
 encrypted, and so may be the last few. `backdrill cleanpoint` finds the
-newest snapshot taken before the change began:
+newest snapshot taken before the change began. Defaults can be set per asset
+(command-line flags override them):
+
+```toml
+[asset.cleanpoint]
+limit = 30              # newest snapshots to examine
+samples = 20            # changed files to restore and measure per pair; 0 = listings only
+threshold_bits = 7.5    # entropy at or above which content counts as encrypted
+ignore = ["/var/lib/app/cache/**", "**/*.tmp"]   # paths that churn by design
+```
 
 ```bash
 sudo backdrill cleanpoint -c /etc/backdrill/backdrill.toml --asset orders
@@ -352,12 +397,28 @@ Things to know:
 - Kopia lists content IDs, so it sees content changes even when size and
   time are unchanged; restic and borg compare size and modification time.
 - It is a heuristic. It catches typical encryption and rename patterns, not
-  slow or partial tampering (e.g. a database whose rows were altered).
-  Restore the clean point with your engine (`restic restore <id>`,
-  `kopia restore <id>`, `borg extract`) and check it before trusting it.
+  slow or partial tampering (e.g. a database whose rows were altered), so
+  check the clean point before trusting it.
 
 Exit code `1` means a suspicious change was found; `--json` prints the full
 report for incident tooling.
+
+**Keep a signed record.** `--sign FILE` signs the report with the policy's
+signing key as an in-toto statement
+([format](predicate-clean-point-v1.md)); `backdrill verify --pubkey
+runner.pub FILE` checks it later, for the incident record or an insurer.
+
+**Drill the clean point.** Prove it actually restores and passes the asset's
+checks, with evidence:
+
+```bash
+sudo backdrill run -c /etc/backdrill/backdrill.toml --asset orders --snapshot f4b9938b
+```
+
+`--snapshot` takes a full ID or a unique prefix of 8+ characters. The run is
+signed and chained like any other, with the pick recorded as `pinned`, but
+it does not count towards compliance either way: drilling an old snapshot
+says nothing about today's backups.
 
 ## Kubernetes
 

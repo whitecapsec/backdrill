@@ -20,3 +20,4 @@ pub mod rekor;
 pub mod report;
 pub mod select;
 pub mod status;
+pub mod tsa;

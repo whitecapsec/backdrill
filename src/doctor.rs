@@ -123,7 +123,25 @@ fn signing_key(policy: &Policy, out: &mut Out) -> Option<ed25519_dalek::Verifyin
 }
 
 fn rekor_checks(out: &mut Out, r: &crate::policy::RekorConfig, has_dir: bool) {
-    match crate::rekor::LogKey::load(r) {
+    if let Some(t) = &r.tsa {
+        match crate::tsa::TsaTrust::load(&t.cert_chain) {
+            Ok(_) => out.ok(
+                "global",
+                format!(
+                    "timestamp authority {} configured; its pinned chain verifies; exercised on the next run",
+                    t.url
+                ),
+            ),
+            Err(e) => out.fail("global", format!("timestamp authority chain: {e:#}")),
+        }
+        if t.url.starts_with("http://") {
+            // Tokens are verified against the pinned chain, so plain http is
+            // tolerable, but it tells the network what is being stamped.
+            out.warn("global", format!("timestamp authority URL {} is plain http", t.url));
+        }
+    }
+    let key_only = crate::policy::RekorConfig { tsa: None, ..r.clone() };
+    match crate::rekor::LogKey::load(&key_only) {
         Ok(log) => out.ok(
             "global",
             format!(

@@ -26,6 +26,10 @@ command = "aws s3 cp \"$BACKDRILL_ANCHOR_FILE\" \"s3://acme-backdrill-anchors/$B
 # [evidence.anchor.rekor]
 # url = "https://log2025-1.rekor.sigstore.dev"
 # log_public_key = "/etc/backdrill/rekor-log.pub"
+# Optional: an RFC 3161 timestamp in each receipt proves *when* it was logged.
+# [evidence.anchor.rekor.tsa]
+# url = "https://timestamp.sigstore.dev/api/v1/timestamp"
+# cert_chain = "/etc/backdrill/tsa-chain.pem"   # pinned, leaf first
 
 [[asset]]
 name = "orders-db"
@@ -55,6 +59,12 @@ tags = ["postgres"]
 pick = ["latest", "random"]
 # Restore only these paths (faster, but such drills cannot claim the RTO).
 # include = ["/var/backups/orders"]
+
+# Defaults for `backdrill cleanpoint --asset orders-db` (ransomware clean point).
+# [asset.cleanpoint]
+# limit = 30
+# samples = 20
+# ignore = ["/var/backups/orders/tmp/**"]
 
 # The backup job runs `backdrill canary /var/backups/orders/.canary` before
 # dumping. If the snapshot holds a canary much older than the snapshot

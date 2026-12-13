@@ -164,6 +164,11 @@ pub struct RekorChecked {
     /// Rekor anchoring). Not a failure: a missing receipt for a run that is
     /// still in the ledger hides nothing.
     pub unreceipted: usize,
+    /// Receipts with a verified RFC 3161 timestamp (0 unless a TSA chain is
+    /// trusted).
+    pub timestamped: usize,
+    /// Trusted time of the newest timestamped receipt.
+    pub latest_time: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Check verified ledger entries against their Rekor receipts: every receipt
@@ -176,13 +181,15 @@ pub fn check_rekor(
     log: &crate::rekor::LogKey,
 ) -> Result<RekorChecked> {
     let verified = crate::rekor::verified_anchors(ledger_dir, asset, runner_keys, log)?;
-    let anchors: Vec<Anchor> = verified.iter().map(|(a, _)| a.clone()).collect();
+    let anchors: Vec<Anchor> = verified.iter().map(|v| v.anchor.clone()).collect();
     let through = check(entries, &anchors).context("Rekor receipts")?;
     Ok(RekorChecked {
         through,
-        log_index: verified.last().map(|(_, i)| *i),
+        log_index: verified.last().map(|v| v.log_index),
         receipts: verified.len(),
         unreceipted: entries.len().saturating_sub(verified.len()),
+        timestamped: verified.iter().filter(|v| v.time.is_some()).count(),
+        latest_time: verified.iter().filter_map(|v| v.time).max(),
     })
 }
 

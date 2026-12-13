@@ -12,8 +12,9 @@
 //! anchor rather than trusting anything the log stored, so a receipt proves
 //! the log committed to exactly this anchor, signed by this runner.
 //!
-//! What a receipt does not prove: *when* (Rekor v2 entries carry no
-//! timestamp; that needs an RFC 3161 timestamp authority), and that no newer
+//! What a receipt does not prove on its own: *when* (Rekor v2 entries carry
+//! no timestamp; configure an RFC 3161 timestamp authority, see
+//! [`crate::tsa`], and each receipt also holds a signed time), and that no newer
 //! receipt existed (Rekor v2 has no search, so deleting the newest run and
 //! its receipt is only caught by someone watching the log, e.g.
 //! rekor-monitor, or by an additional write-once `dir` anchor).
@@ -57,6 +58,10 @@ pub struct Receipt {
     pub log_url: String,
     /// The log's `TransparencyLogEntry`, as returned.
     pub transparency_log_entry: serde_json::Value,
+    /// Base64 of an RFC 3161 `TimeStampToken` over the logged signature,
+    /// when a timestamp authority is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
 }
 
 /// What a verified receipt establishes.
@@ -65,6 +70,9 @@ pub struct Verified {
     pub anchor: Anchor,
     pub log_index: u64,
     pub tree_size: u64,
+    /// The TSA's time, when the receipt has a timestamp and a TSA chain is
+    /// trusted.
+    pub time: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A log's identity: checkpoint origin and Ed25519 checkpoint key.
@@ -72,6 +80,9 @@ pub struct Verified {
 pub struct LogKey {
     pub origin: String,
     pub key: VerifyingKey,
+    /// Pinned timestamp-authority chain. With it, receipt timestamps are
+    /// verified (a bad one fails the receipt); without it they are ignored.
+    pub tsa: Option<crate::tsa::TsaTrust>,
 }
 
 impl LogKey {
@@ -83,7 +94,8 @@ impl LogKey {
         let pem = std::fs::read_to_string(&cfg.log_public_key)
             .with_context(|| format!("reading Rekor log key {}", cfg.log_public_key.display()))?;
         let key = parse_ed25519_pem(&pem).with_context(|| format!("{}", cfg.log_public_key.display()))?;
-        Ok(LogKey { origin, key })
+        let tsa = cfg.tsa.as_ref().map(|t| crate::tsa::TsaTrust::load(&t.cert_chain)).transpose()?;
+        Ok(LogKey { origin, key, tsa })
     }
 }
 
@@ -345,7 +357,35 @@ pub fn verify_receipt(r: &Receipt, runner_keys: &[VerifyingKey], log: &LogKey) -
         verify_inclusion(log_index, cp.size, &leaf, &hashes, &cp.root),
         "inclusion proof does not verify: the log did not commit to this anchor"
     );
-    Ok(Verified { anchor, log_index, tree_size: cp.size })
+    let time = match (&log.tsa, &r.timestamp) {
+        (Some(trust), Some(token)) => {
+            let token = B64.decode(token).context("receipt timestamp is not base64")?;
+            Some(crate::tsa::verify_token(&token, &sig_bytes, trust).context("receipt timestamp")?)
+        }
+        _ => None,
+    };
+    Ok(Verified { anchor, log_index, tree_size: cp.size, time })
+}
+
+/// The signature a receipt logged (what its timestamp covers).
+fn logged_signature(r: &Receipt) -> Result<Vec<u8>> {
+    let tle: Tle = serde_json::from_value(r.transparency_log_entry.clone()).context("parsing log entry")?;
+    let body: Body = serde_json::from_slice(&B64.decode(&tle.canonicalized_body).context("canonicalized body")?)
+        .context("parsing canonicalized body")?;
+    B64.decode(&body.spec.hashed_rekord_v002.signature.content).context("signature")
+}
+
+/// Get an RFC 3161 timestamp over the receipt's logged signature and store
+/// it in the receipt. Returns the TSA's time.
+pub fn add_timestamp(
+    r: &mut Receipt,
+    cfg: &crate::policy::TsaConfig,
+    trust: &crate::tsa::TsaTrust,
+) -> Result<chrono::DateTime<chrono::Utc>> {
+    let sig = logged_signature(r)?;
+    let (token, time) = crate::tsa::stamp(cfg, trust, &sig)?;
+    r.timestamp = Some(B64.encode(token));
+    Ok(time)
 }
 
 /// Log an anchor and return its receipt, verified before it is returned so
@@ -383,12 +423,13 @@ pub fn publish(cfg: &RekorConfig, log: &LogKey, anchor: &Anchor, sk: &SigningKey
         artifact: B64.encode(&artifact),
         log_url: cfg.url.clone(),
         transparency_log_entry: entry,
+        timestamp: None,
     };
     verify_receipt(&receipt, &[sk.verifying_key()], log).context("the log's receipt does not verify")?;
     Ok(receipt)
 }
 
-fn agent(timeout: Duration) -> ureq::Agent {
+pub(crate) fn agent(timeout: Duration) -> ureq::Agent {
     // ring has no post-quantum key exchange, which is why rustls deprecates
     // it. That does not matter here: everything sent to the log is public by
     // design, and a receipt is trusted because its signed checkpoint and
@@ -432,17 +473,17 @@ pub fn write_receipt(entry: &Path, r: &Receipt) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Verify every receipt for `asset` in a ledger directory and return the
-/// anchors they establish, oldest first, ready for [`crate::anchor::check`].
+/// Verify every receipt for `asset` in a ledger directory and return what
+/// they establish, oldest first, ready for [`crate::anchor::check`].
 pub fn verified_anchors(
     ledger_dir: &Path,
     asset: &str,
     runner_keys: &[VerifyingKey],
     log: &LogKey,
-) -> Result<Vec<(Anchor, u64)>> {
+) -> Result<Vec<Verified>> {
     ensure!(is_safe_name(asset), "unsafe asset name {asset:?}");
     let dir = ledger_dir.join(asset);
-    let mut out: Vec<(Anchor, u64)> = Vec::new();
+    let mut out: Vec<Verified> = Vec::new();
     if !dir.exists() {
         return Ok(out);
     }
@@ -456,11 +497,21 @@ pub fn verified_anchors(
             serde_json::from_slice(&std::fs::read(&p)?).with_context(|| format!("parsing receipt {}", p.display()))?;
         let v = verify_receipt(&r, runner_keys, log).with_context(|| format!("receipt {}", p.display()))?;
         ensure!(v.anchor.asset == asset, "receipt {} is for asset {:?}", p.display(), v.anchor.asset);
-        out.push((v.anchor, v.log_index));
+        out.push(v);
     }
-    out.sort_by_key(|(a, _)| a.sequence);
+    out.sort_by_key(|v| v.anchor.sequence);
+    // Later runs cannot carry earlier trusted times.
+    let stamped: Vec<&Verified> = out.iter().filter(|v| v.time.is_some()).collect();
+    for w in stamped.windows(2) {
+        ensure!(
+            w[1].time >= w[0].time,
+            "receipt for sequence {} is timestamped before sequence {}'s",
+            w[1].anchor.sequence,
+            w[0].anchor.sequence
+        );
+    }
     for w in out.windows(2) {
-        let ((a, ia), (b, ib)) = (&w[0], &w[1]);
+        let ((a, ia), (b, ib)) = ((&w[0].anchor, w[0].log_index), (&w[1].anchor, w[1].log_index));
         ensure!(a.sequence != b.sequence, "two receipts for sequence {}", a.sequence);
         ensure!(
             ib > ia,
@@ -549,7 +600,7 @@ pub(crate) mod tests {
         }
 
         pub fn log_key(&self) -> LogKey {
-            LogKey { origin: self.origin.clone(), key: self.key.verifying_key() }
+            LogKey { origin: self.origin.clone(), key: self.key.verifying_key(), tsa: None }
         }
 
         pub fn checkpoint(&self, size: usize, root: &[u8; 32]) -> String {
@@ -575,6 +626,7 @@ pub(crate) mod tests {
                 artifact: B64.encode(&artifact),
                 log_url: "http://fake".into(),
                 transparency_log_entry: self.append(body),
+                timestamp: None,
             }
         }
 
@@ -605,6 +657,13 @@ pub(crate) mod tests {
     /// Serve one HTTP request on 127.0.0.1 with `respond(request_body)`,
     /// returning the base URL.
     fn serve_once(respond: impl FnOnce(&[u8]) -> (u16, String) + Send + 'static) -> String {
+        serve_once_bytes(move |b| {
+            let (s, t) = respond(b);
+            (s, t.into_bytes())
+        })
+    }
+
+    pub(crate) fn serve_once_bytes(respond: impl FnOnce(&[u8]) -> (u16, Vec<u8>) + Send + 'static) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -624,14 +683,15 @@ pub(crate) mod tests {
             }
             let mut body = vec![0; len];
             r.read_exact(&mut body).unwrap();
-            let (status, text) = respond(&body);
+            let (status, data) = respond(&body);
             let mut w = stream;
             write!(
                 w,
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-                text.len()
+                "HTTP/1.1 {status} X\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                data.len()
             )
             .unwrap();
+            w.write_all(&data).unwrap();
         });
         url
     }
@@ -661,7 +721,64 @@ pub(crate) mod tests {
             log_public_key: key,
             origin: Some(log.origin.clone()),
             timeout: Some(Duration::from_secs(5)),
+            tsa: None,
         }
+    }
+
+    #[test]
+    fn receipts_carry_verified_timestamps() {
+        use crate::tsa::tests::TestTsa;
+        let d = tempfile::tempdir().unwrap();
+        let tsa = std::sync::Arc::new(TestTsa::new(false, true));
+        let trust = tsa.trust();
+        let mut fake = FakeLog::new();
+        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+
+        // Stamp over HTTP like a real run: the TSA answers with openssl.
+        let mut stamped = Vec::new();
+        for seq in 1..=2 {
+            let mut r = fake.log(&anchor(seq), &sk);
+            let responder = tsa.clone();
+            let url = serve_once_bytes(move |req| (200, responder.reply(req)));
+            let cfg = crate::policy::TsaConfig { url, cert_chain: tsa.chain.clone(), timeout: None };
+            let t = add_timestamp(&mut r, &cfg, &trust).unwrap();
+            assert!((Utc::now() - t).num_seconds().abs() < 120);
+            stamped.push(r);
+        }
+
+        let mut log = fake.log_key();
+        // Without a trusted chain, timestamps are ignored.
+        assert_eq!(verify_receipt(&stamped[0], &[sk.verifying_key()], &log).unwrap().time, None);
+        log.tsa = Some(trust.clone());
+        let v = verify_receipt(&stamped[0], &[sk.verifying_key()], &log).unwrap();
+        assert!(v.time.is_some());
+
+        // A receipt whose timestamp covers another signature is refused.
+        let mut swapped = stamped[0].clone();
+        swapped.timestamp = stamped[1].timestamp.clone();
+        let e = verify_receipt(&swapped, &[sk.verifying_key()], &log).unwrap_err();
+        assert!(format!("{e:#}").contains("different message"), "{e:#}");
+        // As is one from a TSA that is not pinned.
+        let mut wrong = log.clone();
+        wrong.tsa = Some(TestTsa::new(false, true).trust());
+        assert!(verify_receipt(&stamped[0], &[sk.verifying_key()], &wrong).is_err());
+
+        // verified_anchors reports the times.
+        let asset_dir = d.path().join("db");
+        std::fs::create_dir_all(&asset_dir).unwrap();
+        for (i, r) in stamped.iter().enumerate() {
+            write_receipt(&asset_dir.join(format!("{:08}-x.dsse.json", i + 1)), r).unwrap();
+        }
+        let v = verified_anchors(d.path(), "db", &[sk.verifying_key()], &log).unwrap();
+        assert!(v.iter().all(|v| v.time.is_some()) && v[1].time >= v[0].time);
+
+        // A TSA that is down: the error says so (the run keeps the receipt).
+        let mut r = fake.log(&anchor(3), &sk);
+        let url = serve_once_bytes(|_| (503, b"down".to_vec()));
+        let cfg = crate::policy::TsaConfig { url, cert_chain: tsa.chain.clone(), timeout: None };
+        let e = add_timestamp(&mut r, &cfg, &trust).unwrap_err();
+        assert!(format!("{e:#}").contains("503"), "{e:#}");
+        assert!(r.timestamp.is_none());
     }
 
     #[test]
@@ -792,6 +909,7 @@ pub(crate) mod tests {
             log_public_key: std::env::var("BACKDRILL_REKOR_LOG_KEY").expect("BACKDRILL_REKOR_LOG_KEY").into(),
             origin: std::env::var("BACKDRILL_REKOR_ORIGIN").ok(),
             timeout: None,
+            tsa: None,
         };
         let log = LogKey::load(&cfg).unwrap();
         let sk = SigningKey::generate(&mut rand::rngs::OsRng);

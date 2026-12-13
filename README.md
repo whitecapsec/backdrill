@@ -103,8 +103,15 @@ It compares consecutive snapshots' file listings (ransom notes, mass renames
 to one new extension, churn spikes, mass deletions) and restores a sample of
 changed files from both sides to see whether readable content turned into
 random bytes. It reports the onset, the clean point and the tainted
-snapshots; `--json` for tooling. It is a heuristic that narrows the search,
-not a verdict; see [the install guide](docs/install.md#8-incident-response-finding-a-clean-point).
+snapshots; `--json` for tooling, `--sign FILE` for a signed record. It is a
+heuristic that narrows the search, not a verdict, so drill the clean point
+before restoring from it:
+
+```bash
+backdrill run -c /etc/backdrill/backdrill.toml --asset orders --snapshot f4b9938b
+```
+
+See [the install guide](docs/install.md#8-incident-response-finding-a-clean-point).
 
 Exit codes: `0` all good; `1` a drill failed, an asset is not compliant,
 evidence does not verify, or `cleanpoint` found a suspicious change (`run`,
@@ -148,17 +155,18 @@ fails fast while the first holds the asset's ledger lock.
   The hash chain catches removed or edited past runs; deleting the *newest*
   runs is caught only with `[evidence.anchor]`, which publishes every ledger
   head to write-once storage and, optionally, to a Rekor transparency log
-  with offline-verifiable receipts (see [install](docs/install.md#transparency-log-rekor)
+  with offline-verifiable receipts and RFC 3161 trusted timestamps (see
+  [install](docs/install.md#transparency-log-rekor)
   and the [format spec](docs/predicate-restore-drill-v1.md#chain-semantics-and-limits)).
 
 ## Status
 
-v0.3: restic, Kopia and Borg 1.x backends; local checks and local Postgres;
+v0.4: restic, Kopia and Borg 1.x backends; local checks and local Postgres;
 `doctor` pre-flight; anchoring to write-once storage and to a Rekor v2
-transparency log; release binaries, systemd and Kubernetes packaging. Next,
-driven by the pilot: clean-point detection; Borg 2 and pgBackRest backends;
-container sandboxes; RFC 3161 timestamps for receipts; Sigstore keyless
-signing.
+transparency log with RFC 3161 timestamps; clean-point detection with signed
+reports and pinned drills; release binaries, systemd and Kubernetes
+packaging. Next, driven by the pilot: Borg 2 and pgBackRest backends;
+container sandboxes; Sigstore keyless signing.
 
 ## Development
 

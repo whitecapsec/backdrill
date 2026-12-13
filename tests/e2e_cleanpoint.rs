@@ -113,7 +113,7 @@ test_interval = "7d"
 }
 
 /// Run `backdrill cleanpoint --json` and check onset, clean point and taint.
-fn expect_clean_point(cfg: &Path, attack: Attack) {
+fn expect_clean_point(cfg: &Path, attack: Attack) -> serde_json::Value {
     let out = Cli::cargo_bin("backdrill")
         .unwrap()
         .env("E2E_PW", PW)
@@ -150,6 +150,58 @@ fn expect_clean_point(cfg: &Path, attack: Attack) {
     // Nothing restored is left behind.
     let scratch = cfg.parent().unwrap().join("scratch");
     assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0, "scratch not cleaned");
+    r
+}
+
+fn bd() -> Cli {
+    let mut c = Cli::cargo_bin("backdrill").unwrap();
+    c.env("E2E_PW", PW);
+    c
+}
+
+/// Sign a clean-point report, verify it, catch tampering; then drill the
+/// clean point with `run --snapshot`, which must not count for compliance.
+fn sign_verify_and_drill(cfg: &Path, report: &serde_json::Value) {
+    use predicates::str::contains;
+    let dir = cfg.parent().unwrap();
+    let key = dir.join("runner.key");
+    bd().args(["keygen", "--out"]).arg(&key).assert().success();
+    let signed = dir.join("cleanpoint.dsse.json");
+    bd().args(["cleanpoint", "--asset", "files", "--samples", "3", "--sign"])
+        .arg(&signed)
+        .arg("-c")
+        .arg(cfg)
+        .assert()
+        .code(1);
+    let clean = report["clean_point"]["id"].as_str().unwrap();
+    bd().args(["verify", "--pubkey"])
+        .arg(key.with_extension("pub"))
+        .arg(&signed)
+        .assert()
+        .success()
+        .stdout(contains(format!("clean_point={}", &clean[..12])));
+    // An existing file is never overwritten.
+    bd().args(["cleanpoint", "--asset", "files", "--sign"]).arg(&signed).arg("-c").arg(cfg).assert().code(2);
+
+    let mut env: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&signed).unwrap()).unwrap();
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let payload = String::from_utf8(b64.decode(env["payload"].as_str().unwrap()).unwrap()).unwrap();
+    env["payload"] = b64.encode(payload.replace(clean, &"0".repeat(64))).into();
+    let forged = dir.join("forged.dsse.json");
+    std::fs::write(&forged, env.to_string()).unwrap();
+    bd().args(["verify", "--pubkey"]).arg(key.with_extension("pub")).arg(&forged).assert().code(1);
+
+    bd().args(["run", "--asset", "files", "--snapshot"])
+        .arg(&clean[..12])
+        .arg("-c")
+        .arg(cfg)
+        .assert()
+        .success()
+        .stdout(contains("Pinned"))
+        .stdout(contains(&clean[..12]));
+    bd().args(["status", "-c"]).arg(cfg).assert().code(1).stdout(contains("no passing drill on record"));
+    bd().args(["run", "--snapshot", "deadbeef", "-c"]).arg(cfg).assert().code(2);
 }
 
 fn restic_scenario(attack: Attack) {
@@ -171,7 +223,10 @@ fn restic_scenario(attack: Attack) {
         attack,
         |data| restic(&["backup", "-q", data.to_str().unwrap()]),
     );
-    expect_clean_point(&cfg, attack);
+    let report = expect_clean_point(&cfg, attack);
+    if let Attack::RenameWithNotes = attack {
+        sign_verify_and_drill(&cfg, &report);
+    }
 }
 
 #[test]
