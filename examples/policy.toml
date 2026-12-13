@@ -81,3 +81,26 @@ queries = [
 type = "command"
 run = "test -s var/backups/orders/schema.sql"
 timeout = "1m"
+
+# Other engines: replace the [asset.source] block above with one of these.
+#
+# Kopia: connect read-only once (`kopia repository connect ... --readonly`),
+# then point config_file at the result. Restores land at the same absolute
+# paths as restic's. `tags` matches any listed tag.
+#
+#   [asset.source]
+#   type = "kopia"
+#   config_file = "/etc/backdrill/kopia-readonly.config"
+#   cache_dir = "/var/cache/backdrill/kopia"
+#   password_env = "KOPIA_PASSWORD"
+#   host = "db-1"
+#
+# Borg 1.x: create archives with ABSOLUTE source paths (`borg create
+# repo::name /var/backups/orders`). Restores rely on that layout.
+# Borg has no tags, so only `host` filters.
+#
+#   [asset.source]
+#   type = "borg"
+#   repository = "ssh://backup@backup-host/./orders"
+#   password_file = "/etc/backdrill/borg-passphrase"
+#   host = "db-1"

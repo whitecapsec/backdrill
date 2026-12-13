@@ -120,7 +120,7 @@ pub fn run_with_backend(policy: &Policy, asset: &Asset, sk: &SigningKey, backend
         .iter()
         .map(|d| Subject {
             name: format!("{}:{}#{}", backend.kind(), location, d.snapshot.id),
-            digest: BTreeMap::from([("sha256".to_string(), d.snapshot.id.clone())]),
+            digest: BTreeMap::from([(backend.id_digest().to_string(), d.snapshot.id.clone())]),
         })
         .collect();
     if subject.is_empty() {

@@ -199,6 +199,9 @@ fn asset_checks(
             "storage credentials can WRITE to the repository (a lock file was created and removed): \
              give the drill runner read-only credentials so it cannot delete the backups it tests",
         ),
+        Ok(WriteProbe::ClientReadOnly(why)) => {
+            out.ok(a, format!("engine connection is read-only ({why}); storage credentials were not tested"))
+        }
         Ok(WriteProbe::Unsupported) => out.warn(a, "cannot tell whether storage credentials are read-only"),
         Ok(WriteProbe::Unknown(why)) => out.warn(a, format!("write probe inconclusive: {why}")),
         Err(e) => out.warn(a, format!("write probe failed: {e:#}")),

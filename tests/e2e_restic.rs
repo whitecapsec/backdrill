@@ -10,8 +10,14 @@ use rand::RngCore;
 
 const PW: &str = "correct horse battery staple";
 
+/// When `BACKDRILL_REQUIRE_ENGINES` is set (CI), a missing restic fails the
+/// test instead of skipping it silently.
 fn have_restic() -> bool {
-    Command::new("restic").arg("version").output().map(|o| o.status.success()).unwrap_or(false)
+    let ok = Command::new("restic").arg("version").output().map(|o| o.status.success()).unwrap_or(false);
+    if !ok && std::env::var_os("BACKDRILL_REQUIRE_ENGINES").is_some() {
+        panic!("restic is required here (BACKDRILL_REQUIRE_ENGINES is set)");
+    }
+    ok
 }
 
 fn restic(repo: &Path, args: &[&str]) {

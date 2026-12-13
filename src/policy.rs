@@ -114,6 +114,58 @@ pub struct Slo {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Source {
     Restic(ResticSource),
+    Kopia(KopiaSource),
+    Borg(BorgSource),
+}
+
+/// Kopia repository. Connect once with `kopia repository connect ... --readonly`
+/// and point `config_file` at the result; backdrill never connects by itself,
+/// so the storage credentials it uses are the read-only ones from that step.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KopiaSource {
+    pub config_file: PathBuf,
+    /// Path to the kopia binary. Defaults to `kopia` on PATH.
+    #[serde(default)]
+    pub binary: Option<PathBuf>,
+    /// Kopia cache directory. Kopia needs a writable cache even for reads.
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub password_env: Option<String>,
+    #[serde(default)]
+    pub password_file: Option<PathBuf>,
+    /// Only snapshots whose source host matches.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Only snapshots carrying these tags (`kopia snapshot create --tags=…`).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Only snapshots whose source path is one of these.
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+/// Borg repository, local or `ssh://`. Borg has no tags, so only `host` filters.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BorgSource {
+    pub repository: String,
+    /// Path to the borg binary. Defaults to `borg` on PATH.
+    #[serde(default)]
+    pub binary: Option<PathBuf>,
+    #[serde(default)]
+    pub password_env: Option<String>,
+    #[serde(default)]
+    pub password_file: Option<PathBuf>,
+    #[serde(default)]
+    pub password_command: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Pass `--bypass-lock` so read-only storage credentials work. Same
+    /// reasoning as `ResticSource::no_lock`.
+    #[serde(default = "default_true")]
+    pub no_lock: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -295,16 +347,24 @@ impl Policy {
             if a.drill.pick.is_empty() {
                 bail!("asset {}: drill.pick must not be empty", a.name);
             }
-            match &a.source {
-                Source::Restic(r) => {
-                    let n = [r.password_env.is_some(), r.password_file.is_some(), r.password_command.is_some()]
-                        .iter()
-                        .filter(|x| **x)
-                        .count();
-                    if n > 1 {
-                        bail!("asset {}: set at most one of password_env/password_file/password_command", a.name);
-                    }
+            let sources: Vec<(&str, bool)> = match &a.source {
+                Source::Restic(r) => vec![
+                    ("password_env", r.password_env.is_some()),
+                    ("password_file", r.password_file.is_some()),
+                    ("password_command", r.password_command.is_some()),
+                ],
+                Source::Borg(b) => vec![
+                    ("password_env", b.password_env.is_some()),
+                    ("password_file", b.password_file.is_some()),
+                    ("password_command", b.password_command.is_some()),
+                ],
+                Source::Kopia(k) => {
+                    vec![("password_env", k.password_env.is_some()), ("password_file", k.password_file.is_some())]
                 }
+            };
+            if sources.iter().filter(|(_, set)| *set).count() > 1 {
+                let names: Vec<&str> = sources.iter().map(|(n, _)| *n).collect();
+                bail!("asset {}: set at most one of {}", a.name, names.join("/"));
             }
             for c in &a.checks {
                 let paths: Vec<&str> = match c {

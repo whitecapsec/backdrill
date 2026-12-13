@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use super::{redact_location, Backend, RestoreStats, Snapshot, WriteProbe};
+use super::{classify_lock_failure, redact_location, Backend, RestoreStats, Snapshot, WriteProbe};
 use crate::exec;
 use crate::policy::ResticSource;
 
@@ -70,18 +70,6 @@ impl Restic {
         }
         c.arg("--no-cache").arg("--quiet");
         Ok(c)
-    }
-}
-
-/// Classify the stderr of a locking restic command that failed.
-pub fn classify_lock_failure(stderr: &str) -> WriteProbe {
-    let tail = stderr.trim().lines().last().unwrap_or("").to_string();
-    let l = stderr.to_ascii_lowercase();
-    let refused = ["permission denied", "access denied", "accessdenied", "read-only", "forbidden", "403"];
-    if l.contains("lock") && refused.iter().any(|r| l.contains(r)) {
-        WriteProbe::ReadOnly(tail)
-    } else {
-        WriteProbe::Unknown(tail)
     }
 }
 
@@ -165,6 +153,11 @@ impl Backend for Restic {
         } else {
             classify_lock_failure(&String::from_utf8_lossy(&out.stderr))
         })
+    }
+
+    fn id_digest(&self) -> &'static str {
+        // restic snapshot IDs are the SHA-256 of the snapshot object.
+        "sha256"
     }
 
     fn restore_size(&self, snap: &Snapshot) -> Result<Option<u64>> {

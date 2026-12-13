@@ -10,7 +10,7 @@ Why this exists, with sources: [docs/market-research.md](docs/market-research.md
 
 ## What a drill does
 
-1. Lists snapshots (restic today), and fails the RPO if the newest is too old.
+1. Lists snapshots (restic, Kopia or Borg), and fails the RPO if the newest is too old.
 2. Picks the **latest** snapshot plus a **seeded random** older one (seed recorded).
 3. Restores each into a private `0700` scratch dir with `--no-lock`, so the
    runner works with **read-only** storage credentials.
@@ -110,7 +110,8 @@ fails fast while the first holds the asset's ledger lock.
 
 - **Read-only credentials.** Backups are the attacker's first target; the
   drill runner must not become a way to delete them. `no_lock = true` (the
-  default) lets restic restore with read-only storage access.
+  default) lets restic and Borg restore with read-only storage access. Kopia
+  is connected once with `kopia repository connect --readonly`.
 - **Secrets** travel only through the child environment; remote repository
   locations are reduced to backend + host plus a fingerprint before they are
   logged or signed.
@@ -136,9 +137,9 @@ fails fast while the first holds the asset's ledger lock.
 
 ## Status
 
-v0.2: restic backend; local checks and local Postgres; `doctor`
-pre-flight; anchoring to write-once storage; release binaries, systemd and
-Kubernetes packaging. Next, driven by the pilot: Kopia, Borg 2 and
+v0.3: restic, Kopia and Borg 1.x backends; local checks and local Postgres;
+`doctor` pre-flight; anchoring to write-once storage; release binaries,
+systemd and Kubernetes packaging. Next, driven by the pilot: Borg 2 and
 pgBackRest backends; container sandboxes; Sigstore keyless signing and
 transparency-log (Rekor/SCITT) anchors.
 
@@ -148,7 +149,8 @@ transparency-log (Rekor/SCITT) anchors.
 cargo test
 ```
 
-The end-to-end tests run real `restic` and Postgres 16 when installed and
-skip otherwise.
+The end-to-end tests run real `restic`, `borg`, `kopia` and Postgres 16 when
+installed and skip otherwise. Set `BACKDRILL_REQUIRE_ENGINES=1` to make a
+missing engine a failure instead (CI does this).
 
 License: Apache-2.0.

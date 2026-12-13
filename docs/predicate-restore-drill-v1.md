@@ -15,8 +15,11 @@ one producer.
 - Payload: [in-toto Statement v1](https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md).
 - `subject`: one entry per drilled snapshot.
   `name` = `<backend>:<redacted-location>#<snapshot-id>`,
-  `digest.sha256` = the snapshot ID (restic snapshot IDs are SHA-256 of the
-  snapshot object, so this is a real content digest). A run that drilled
+  `digest` is keyed by the engine's ID scheme. For restic, `sha256`: restic
+  snapshot IDs are the SHA-256 of the snapshot object, a real content digest.
+  For Kopia, `kopia-manifest-id`; for Borg, `borg-archive-id` (Borg's IDs are
+  keyed HMACs, so an outside verifier cannot recompute them). Only the
+  `sha256` key promises a recomputable digest. A run that drilled
   nothing (e.g. the repository could not be opened) has a single subject
   `backdrill-asset:<name>` so the failure is still recorded.
 
