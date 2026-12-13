@@ -35,6 +35,7 @@ pub fn pick(snapshots: &[Snapshot], picks: &[Pick], seed: u64) -> Vec<Picked> {
         let s = match p {
             Pick::Latest => sorted.last(),
             Pick::Oldest => sorted.first(),
+            Pick::Pinned => None,
             Pick::Random => unreachable!(),
         };
         if let Some(s) = s {

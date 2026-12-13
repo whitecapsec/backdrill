@@ -53,6 +53,12 @@ enum Cmd {
         /// Print the signed statement(s) as JSON.
         #[arg(long)]
         json: bool,
+        /// Drill exactly this snapshot (full ID or a unique prefix of 8+
+        /// characters) instead of the policy picks, e.g. a clean point found
+        /// by `cleanpoint`. Needs exactly one --asset. The run is signed and
+        /// chained like any other but does not count towards compliance.
+        #[arg(long)]
+        snapshot: Option<String>,
     },
     /// Check every asset against its policy using verified evidence. Exit 1 if any is non-compliant.
     Status {
@@ -83,6 +89,10 @@ enum Cmd {
         /// The Rekor log's checkpoint origin, e.g. log2025-1.rekor.sigstore.dev.
         #[arg(long, requires = "rekor_key")]
         rekor_origin: Option<String>,
+        /// Timestamp authority certificate chain (PEM, leaf first): also
+        /// verify the RFC 3161 timestamps in the Rekor receipts.
+        #[arg(long, requires = "rekor_key")]
+        tsa_chain: Option<PathBuf>,
         /// Individual `.dsse.json` envelope files.
         files: Vec<PathBuf>,
     },
@@ -106,20 +116,27 @@ enum Cmd {
         config: PathBuf,
         #[arg(long)]
         asset: String,
-        /// Examine at most this many of the newest snapshots.
-        #[arg(long, default_value_t = 30)]
-        limit: usize,
-        /// Changed files to restore and measure per snapshot pair (0: listings only).
-        #[arg(long, default_value_t = 20)]
-        samples: usize,
-        /// Entropy (bits/byte) at or above which content counts as encrypted.
-        #[arg(long, default_value_t = 7.5)]
-        threshold_bits: f64,
+        /// Examine at most this many of the newest snapshots
+        /// [default: the asset's cleanpoint.limit, else 30].
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Changed files to restore and measure per snapshot pair, 0 for
+        /// listings only [default: cleanpoint.samples, else 20].
+        #[arg(long)]
+        samples: Option<usize>,
+        /// Entropy (bits/byte) at or above which content counts as encrypted
+        /// [default: cleanpoint.threshold_bits, else 7.5].
+        #[arg(long)]
+        threshold_bits: Option<f64>,
         /// Timeout for each sample restore.
         #[arg(long, default_value = "1h", value_parser = humantime::parse_duration)]
         timeout: Duration,
         #[arg(long)]
         json: bool,
+        /// Also sign the report with the policy's signing key and write the
+        /// DSSE envelope to this new file (check it with `backdrill verify`).
+        #[arg(long, value_name = "FILE")]
+        sign: Option<PathBuf>,
     },
     /// Write a canary file (RFC 3339 timestamp). Run right before each backup.
     Canary { path: PathBuf },
@@ -177,7 +194,7 @@ fn real_main() -> Result<ExitCode> {
             println!("ok: {} asset(s)", p.assets.len());
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Run { config, assets, json } => cmd_run(&config, &assets, json),
+        Cmd::Run { config, assets, json, snapshot } => cmd_run(&config, &assets, json, snapshot.as_deref()),
         Cmd::Status { config, pubkey, json } => {
             let policy = Policy::load(&config)?;
             let keys = trusted_keys(&policy, &pubkey)?;
@@ -194,7 +211,7 @@ fn real_main() -> Result<ExitCode> {
             }
             Ok(if st.iter().all(|s| s.compliant) { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
-        Cmd::Verify { pubkey, ledger, anchors, rekor_key, rekor_origin, files } => {
+        Cmd::Verify { pubkey, ledger, anchors, rekor_key, rekor_origin, tsa_chain, files } => {
             let keys = load_keys(&pubkey)?;
             let rekor_log = match (&rekor_key, &rekor_origin) {
                 (Some(k), Some(o)) => {
@@ -202,6 +219,7 @@ fn real_main() -> Result<ExitCode> {
                     Some(backdrill::rekor::LogKey {
                         origin: o.clone(),
                         key: backdrill::rekor::parse_ed25519_pem(&pem).with_context(|| format!("{}", k.display()))?,
+                        tsa: tsa_chain.as_deref().map(backdrill::tsa::TsaTrust::load).transpose()?,
                     })
                 }
                 _ => None,
@@ -212,18 +230,30 @@ fn real_main() -> Result<ExitCode> {
             let mut bad = false;
             for f in &files {
                 let res = evidence::read_envelope(f).and_then(|env| attest::verify(&env, &keys)).and_then(|payload| {
+                    let kind: serde_json::Value = serde_json::from_slice(&payload)?;
+                    if kind["predicateType"] == backdrill::cleanpoint::PREDICATE_TYPE {
+                        let st = backdrill::cleanpoint::parse_statement(&payload)?;
+                        let r = &st.predicate.report;
+                        let short = |s: &Option<backdrill::cleanpoint::SnapRef>| {
+                            s.as_ref().map_or("-".to_string(), |s| s.id[..s.id.len().min(12)].to_string())
+                        };
+                        return Ok(format!(
+                            "clean-point report asset={} clean_point={} onset={} generated={}",
+                            st.predicate.asset,
+                            short(&r.clean_point),
+                            short(&r.onset),
+                            st.predicate.generated_at.to_rfc3339()
+                        ));
+                    }
                     let st: evidence::DrillStatement = serde_json::from_slice(&payload)?;
                     evidence::check_statement(&st)?;
-                    Ok(st)
+                    Ok(format!(
+                        "asset={} seq={} verdict={:?}",
+                        st.predicate.asset, st.predicate.chain.sequence, st.predicate.verdict
+                    ))
                 });
                 match res {
-                    Ok(st) => println!(
-                        "ok   {}  asset={} seq={} verdict={:?}",
-                        f.display(),
-                        st.predicate.asset,
-                        st.predicate.chain.sequence,
-                        st.predicate.verdict
-                    ),
+                    Ok(what) => println!("ok   {}  {what}", f.display()),
                     Err(e) => {
                         bad = true;
                         println!("FAIL {}  {e:#}", f.display());
@@ -283,13 +313,22 @@ fn real_main() -> Result<ExitCode> {
                             match rekor {
                                 Some(r) if r.receipts == 0 => ", NO Rekor receipts found".to_string(),
                                 Some(r) => format!(
-                                    ", Rekor receipts through sequence {} (log index {}){}",
+                                    ", Rekor receipts through sequence {} (log index {}){}{}",
                                     r.through,
                                     r.log_index.unwrap_or(0),
                                     if r.unreceipted > 0 {
                                         format!(", {} run(s) without a receipt", r.unreceipted)
                                     } else {
                                         String::new()
+                                    },
+                                    match (&tsa_chain, r.latest_time) {
+                                        (Some(_), Some(t)) => format!(
+                                            ", {} timestamped (newest {})",
+                                            r.timestamped,
+                                            t.format("%Y-%m-%d %H:%M:%S UTC")
+                                        ),
+                                        (Some(_), None) => ", none timestamped".to_string(),
+                                        _ => String::new(),
                                     }
                                 ),
                                 None => String::new(),
@@ -338,16 +377,30 @@ fn real_main() -> Result<ExitCode> {
             let ok = status::evaluate(&policy, &keys, now).iter().all(|s| s.compliant);
             Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
-        Cmd::Cleanpoint { config, asset, limit, samples, threshold_bits, timeout, json } => {
+        Cmd::Cleanpoint { config, asset, limit, samples, threshold_bits, timeout, json, sign } => {
             use backdrill::cleanpoint;
             let policy = Policy::load(&config)?;
             let a = policy.asset(&asset).with_context(|| format!("unknown asset {asset:?}"))?;
             let scratch = policy.evidence.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
             std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
-            let opts = cleanpoint::Options { limit, samples, threshold_bits, timeout, scratch };
+            let cp = &a.cleanpoint;
+            let opts = cleanpoint::Options {
+                limit: limit.unwrap_or(cp.limit),
+                samples: samples.unwrap_or(cp.samples),
+                threshold_bits: threshold_bits.unwrap_or(cp.threshold_bits),
+                timeout,
+                scratch,
+                ignore: cp.ignore.clone(),
+            };
             cleanpoint::check_options(&opts)?;
             let backend = backdrill::backend::from_source(&a.source);
+            // Load the key first: a missing key must not cost a long analysis.
+            let sk = sign.as_ref().map(|_| attest::load_signing_key(&policy.evidence.signing_key)).transpose()?;
             let r = cleanpoint::run(&a.name, backend.as_ref(), &opts)?;
+            if let (Some(path), Some(sk)) = (&sign, &sk) {
+                cleanpoint::write_signed(path, &cleanpoint::statement(&r, backend.as_ref(), &opts), sk)?;
+                eprintln!("signed clean-point report written to {}", path.display());
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
@@ -364,8 +417,11 @@ fn real_main() -> Result<ExitCode> {
     }
 }
 
-fn cmd_run(config: &Path, only: &[String], json: bool) -> Result<ExitCode> {
+fn cmd_run(config: &Path, only: &[String], json: bool, pinned: Option<&str>) -> Result<ExitCode> {
     let policy = Policy::load(config)?;
+    if pinned.is_some() && only.len() != 1 {
+        bail!("--snapshot needs exactly one --asset");
+    }
     for name in only {
         if policy.asset(name).is_none() {
             bail!("unknown asset {name:?}");
@@ -378,7 +434,7 @@ fn cmd_run(config: &Path, only: &[String], json: bool) -> Result<ExitCode> {
         // One asset's infrastructure error (lock held, ledger unwritable) must
         // not stop the others, and it is a drill failure (exit 1), not a
         // usage error.
-        let out = match drill::run_asset(&policy, asset, &sk) {
+        let out = match drill::run_asset(&policy, asset, &sk, pinned) {
             Ok(o) => o,
             Err(e) => {
                 all_pass = false;

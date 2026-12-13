@@ -59,8 +59,11 @@ pub fn evaluate(policy: &Policy, trusted: &[VerifyingKey], now: DateTime<Utc>) -
             s.runs = entries.len();
             s.head = entries.last().map(|e| e.digest.clone());
             s.last_run = entries.last().map(|e| e.statement.predicate.finished_at);
-            s.last_verdict = entries.last().map(|e| e.statement.predicate.verdict);
-            s.last_pass = entries
+            // Pinned runs (one operator-chosen snapshot) say nothing about the
+            // current backups, so compliance ignores them.
+            let scheduled: Vec<_> = entries.iter().filter(|e| !e.statement.predicate.pinned()).collect();
+            s.last_verdict = scheduled.last().map(|e| e.statement.predicate.verdict);
+            s.last_pass = scheduled
                 .iter()
                 .rev()
                 .find(|e| e.statement.predicate.verdict == Verdict::Pass)

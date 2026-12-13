@@ -43,7 +43,7 @@ one producer.
 
 | Field | Meaning |
 | --- | --- |
-| `pick` | `latest`, `random` or `oldest` |
+| `pick` | `latest`, `random`, `oldest`, or `pinned`: one snapshot named by the operator (`run --snapshot`). A run with a `pinned` drill is in the chain like any other but does not count towards compliance |
 | `snapshot` | `{id, time, hostname, paths, tags}` |
 | `scope` | `full` or `partial`. Only `full` drills may claim an RTO |
 | `restore` | `{ok, durationMs, files, bytes, error?}` |
@@ -83,8 +83,13 @@ Limits, stated plainly:
    rebuilds the log leaf from the anchor (RFC 8785 canonical entry, RFC 6962
    leaf hash), checks the runner's signature, the inclusion proof and the
    log's signed checkpoint, then applies the same truncation and rewrite
-   checks as for an anchor store. Receipts carry no timestamp, and because
-   Rekor v2 has no search, deleting the newest run together with its receipt
-   is detected only by watching the log or by a write-once anchor store.
-4. A future version will add RFC 3161 timestamps to receipts and Sigstore
-   keyless signing; the predicate is designed to carry over unchanged.
+   checks as for an anchor store. Because Rekor v2 has no search, deleting
+   the newest run together with its receipt is detected only by watching the
+   log or by a write-once anchor store.
+4. Rekor entries carry no time. With `[evidence.anchor.rekor.tsa]`, each
+   receipt also holds an RFC 3161 `TimeStampToken` (base64 DER, field
+   `timestamp`) over the logged signature bytes (message imprint SHA-256).
+   Verifiers check it against a pinned TSA chain; times must not decrease
+   with sequence. A receipt without a token is still valid, but proves no time.
+5. A future version may add Sigstore keyless signing; the predicate is
+   designed to carry over unchanged.

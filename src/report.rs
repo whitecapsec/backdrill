@@ -241,6 +241,7 @@ fn pick_name(p: Pick) -> &'static str {
         Pick::Latest => "latest",
         Pick::Random => "random",
         Pick::Oldest => "oldest",
+        Pick::Pinned => "pinned",
     }
 }
 
@@ -300,12 +301,17 @@ impl<'a> AssetView<'a> {
         }
     }
 
+    /// Newest scheduled run. Pinned runs (`run --snapshot`) are listed in
+    /// the report but do not count towards compliance.
     fn latest(&self) -> Option<&'a Entry> {
-        self.entries().last()
+        self.entries().iter().rev().find(|e| !e.statement.predicate.pinned())
     }
 
     fn last_pass(&self) -> Option<&'a Entry> {
-        self.entries().iter().rev().find(|e| e.statement.predicate.verdict == Verdict::Pass)
+        self.entries()
+            .iter()
+            .rev()
+            .find(|e| e.statement.predicate.verdict == Verdict::Pass && !e.statement.predicate.pinned())
     }
 
     /// Newest passing drill that finished no more than `secs` before now.
@@ -313,7 +319,7 @@ impl<'a> AssetView<'a> {
         self.entries().iter().rev().find(|e| {
             let p = &e.statement.predicate;
             let age = (self.now - p.finished_at).num_seconds();
-            p.verdict == Verdict::Pass && age >= 0 && age as u64 <= secs
+            p.verdict == Verdict::Pass && !p.pinned() && age >= 0 && age as u64 <= secs
         })
     }
 
@@ -404,7 +410,13 @@ impl<'a> AssetView<'a> {
                 };
                 let rekor = self.rekor.as_ref().map(|r| match (r.through, r.log_index) {
                     (0, _) | (_, None) => "no Rekor receipts".to_string(),
-                    (n, Some(i)) => format!("Rekor receipts through #{n} (log index {i})"),
+                    (n, Some(i)) => match r.latest_time {
+                        Some(t) => format!(
+                            "Rekor receipts through #{n} (log index {i}, timestamped {})",
+                            t.format("%Y-%m-%d %H:%M UTC")
+                        ),
+                        None => format!("Rekor receipts through #{n} (log index {i})"),
+                    },
                 });
                 let anchors: Vec<String> = dir.into_iter().chain(rekor).collect();
                 if anchors.is_empty() {

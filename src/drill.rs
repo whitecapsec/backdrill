@@ -17,7 +17,7 @@ use crate::attest::{self, Statement, Subject};
 use crate::backend::{self, Backend, Snapshot};
 use crate::checks::{self, Ctx};
 use crate::evidence::*;
-use crate::policy::{Asset, Policy};
+use crate::policy::{Asset, Pick, Policy};
 use crate::select;
 
 pub struct Outcome {
@@ -31,9 +31,27 @@ pub struct Outcome {
     pub rekor_log_index: Option<u64>,
 }
 
-pub fn run_asset(policy: &Policy, asset: &Asset, sk: &SigningKey) -> Result<Outcome> {
+/// Run one asset's drill. `pinned` restores exactly that snapshot (full ID
+/// or a unique prefix of at least 8 characters) instead of the policy picks.
+pub fn run_asset(policy: &Policy, asset: &Asset, sk: &SigningKey, pinned: Option<&str>) -> Result<Outcome> {
     let backend = backend::from_source(&asset.source);
-    run_with_backend(policy, asset, sk, backend.as_ref())
+    run_with_backend(policy, asset, sk, backend.as_ref(), pinned)
+}
+
+/// The snapshot `id` names: an exact ID, or a unique prefix of 8+ chars.
+fn find_pinned<'a>(snapshots: &'a [Snapshot], id: &str) -> std::result::Result<&'a Snapshot, String> {
+    if let Some(s) = snapshots.iter().find(|s| s.id == id) {
+        return Ok(s);
+    }
+    if id.len() < 8 {
+        return Err(format!("pinned snapshot {id:?} not found (give the full ID or at least 8 characters)"));
+    }
+    let hits: Vec<&Snapshot> = snapshots.iter().filter(|s| s.id.starts_with(id)).collect();
+    match hits[..] {
+        [s] => Ok(s),
+        [] => Err(format!("pinned snapshot {id:?} not found among the asset's snapshots")),
+        _ => Err(format!("pinned snapshot prefix {id:?} matches {} snapshots", hits.len())),
+    }
 }
 
 /// Snapshots dated further than this into the future fail the RPO check.
@@ -41,7 +59,13 @@ const CLOCK_SKEW: i64 = 300;
 /// Restore timeout when no RTO bounds it (or the restore is partial).
 const DEFAULT_RESTORE_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
-pub fn run_with_backend(policy: &Policy, asset: &Asset, sk: &SigningKey, backend: &dyn Backend) -> Result<Outcome> {
+pub fn run_with_backend(
+    policy: &Policy,
+    asset: &Asset,
+    sk: &SigningKey,
+    backend: &dyn Backend,
+    pinned: Option<&str>,
+) -> Result<Outcome> {
     // Hold the asset lock for the whole run: overlapping runs would fork the
     // chain, and the seed below depends on the chain head.
     let ledger = Ledger::new(&policy.evidence.dir);
@@ -96,7 +120,20 @@ pub fn run_with_backend(policy: &Policy, asset: &Asset, sk: &SigningKey, backend
     let candidate_ids = select::order(&snapshots).into_iter().map(|s| s.id.clone()).collect::<Vec<_>>();
     let candidates_digest = attest::digest_bytes(candidate_ids.join("\n").as_bytes());
     let seed = derive_seed(&asset.name, chain.previous.as_deref(), &candidates_digest);
-    let picked = select::pick(&snapshots, &asset.drill.pick, seed);
+    let picked = match pinned {
+        None => select::pick(&snapshots, &asset.drill.pick, seed),
+        Some(id) => match find_pinned(&snapshots, id) {
+            Ok(s) => vec![select::Picked { pick: Pick::Pinned, snapshot: s.clone() }],
+            Err(e) => {
+                // Not found is a failed run on record, not a silent no-op.
+                // (With no snapshots at all, that failure is already there.)
+                if !snapshots.is_empty() {
+                    failures.push(e);
+                }
+                vec![]
+            }
+        },
+    };
 
     let scratch_base = policy.evidence.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
     std::fs::create_dir_all(&scratch_base).ok();
@@ -170,19 +207,32 @@ pub fn run_with_backend(policy: &Policy, asset: &Asset, sk: &SigningKey, backend
             published.push(crate::anchor::publish(cfg, &a, &scratch_base).map_err(|e| format!("{e:#}"))?);
         }
         if let Some(rcfg) = &cfg.rekor {
-            let logged = crate::rekor::LogKey::load(rcfg)
-                .and_then(|log| crate::rekor::publish(rcfg, &log, &a, sk))
-                .and_then(|r| {
-                    let idx: Option<u64> = r.transparency_log_entry["logIndex"].as_str().and_then(|s| s.parse().ok());
-                    crate::rekor::write_receipt(&path, &r).map(|p| (p, idx))
-                })
-                .map_err(|e| format!("Rekor: {e:#}"))?;
-            rekor_log_index = logged.1;
+            let log = crate::rekor::LogKey::load(rcfg).map_err(|e| format!("Rekor: {e:#}"))?;
+            let mut r = crate::rekor::publish(rcfg, &log, &a, sk).map_err(|e| format!("Rekor: {e:#}"))?;
+            // The entry is in the log now: a timestamp failure must not lose
+            // its receipt. Write it unstamped and report the failure.
+            let stamped = match (&rcfg.tsa, &log.tsa) {
+                (Some(cfg), Some(trust)) => Some(crate::rekor::add_timestamp(&mut r, cfg, trust)),
+                _ => None,
+            };
+            let idx: Option<u64> = r.transparency_log_entry["logIndex"].as_str().and_then(|s| s.parse().ok());
+            let receipt = crate::rekor::write_receipt(&path, &r).map_err(|e| format!("Rekor: {e:#}"))?;
+            rekor_log_index = idx;
             published.push(format!(
                 "Rekor log index {} (receipt {})",
-                logged.1.map_or("?".into(), |i| i.to_string()),
-                logged.0.display()
+                idx.map_or("?".into(), |i| i.to_string()),
+                receipt.display()
             ));
+            match stamped {
+                Some(Ok(t)) => published.push(format!("timestamped {}", t.to_rfc3339())),
+                Some(Err(e)) => {
+                    return Err(format!(
+                        "{}; but the RFC 3161 timestamp failed (receipt kept without one): {e:#}",
+                        published.join("; ")
+                    ))
+                }
+                None => {}
+            }
         }
         Ok(published.join("; "))
     });
@@ -379,11 +429,43 @@ path = "/f"
         let p = policy(d.path());
         let sk = SigningKey::generate(&mut rand::rngs::OsRng);
         let fake = Fake { seen_mode: 0.into(), fail_restore: false, age_hours: 0 };
-        let out = run_with_backend(&p, &p.assets[0], &sk, &fake).unwrap();
+        let out = run_with_backend(&p, &p.assets[0], &sk, &fake, None).unwrap();
         assert_eq!(fake.seen_mode.get(), 0o700);
         assert_eq!(out.statement.predicate.verdict, Verdict::Pass, "{:?}", out.statement.predicate.failures);
         assert_eq!(out.statement.predicate.drills.len(), 2);
         assert_eq!(std::fs::read_dir(d.path().join("scratch")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn pinned_runs_drill_one_snapshot_and_leave_compliance_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let p = policy(d.path());
+        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let ok = Fake { seen_mode: 0.into(), fail_restore: false, age_hours: 0 };
+        run_with_backend(&p, &p.assets[0], &sk, &ok, None).unwrap();
+
+        let older = format!("{:064x}", 2);
+        let pr = run_with_backend(&p, &p.assets[0], &sk, &ok, Some(&older)).unwrap().statement.predicate;
+        assert_eq!(pr.drills.len(), 1);
+        assert_eq!((pr.drills[0].pick, pr.drills[0].snapshot.id.as_str()), (Pick::Pinned, older.as_str()));
+        assert!(pr.pinned());
+
+        // A failing pinned run is recorded, but status still judges the
+        // scheduled runs.
+        let broken = Fake { seen_mode: 0.into(), fail_restore: true, age_hours: 0 };
+        let pr = run_with_backend(&p, &p.assets[0], &sk, &broken, Some(&older)).unwrap().statement.predicate;
+        assert_eq!(pr.verdict, Verdict::Fail);
+        let st = crate::status::evaluate(&p, &[sk.verifying_key()], Utc::now());
+        assert!(st[0].compliant, "{}", st[0].reason);
+        assert_eq!(st[0].runs, 3);
+
+        // Unknown, short and ambiguous IDs fail the run with a reason.
+        for (id, why) in [("ffffffff", "not found"), ("0000000", "at least 8"), ("00000000", "matches 2")] {
+            let pr = run_with_backend(&p, &p.assets[0], &sk, &ok, Some(id)).unwrap().statement.predicate;
+            assert_eq!(pr.verdict, Verdict::Fail);
+            assert!(pr.drills.is_empty());
+            assert!(pr.failures.iter().any(|f| f.contains(why)), "{id}: {:?}", pr.failures);
+        }
     }
 
     #[test]
@@ -392,7 +474,7 @@ path = "/f"
         let p = policy(d.path());
         let sk = SigningKey::generate(&mut rand::rngs::OsRng);
         let fake = Fake { seen_mode: 0.into(), fail_restore: true, age_hours: 0 };
-        let out = run_with_backend(&p, &p.assets[0], &sk, &fake).unwrap();
+        let out = run_with_backend(&p, &p.assets[0], &sk, &fake, None).unwrap();
         let pr = &out.statement.predicate;
         assert_eq!(pr.verdict, Verdict::Fail);
         assert!(pr.failures.iter().any(|f| f.contains("disk on fire")), "{:?}", pr.failures);
@@ -404,7 +486,7 @@ path = "/f"
         let p = policy(d.path());
         let sk = SigningKey::generate(&mut rand::rngs::OsRng);
         let fake = Fake { seen_mode: 0.into(), fail_restore: false, age_hours: -48 };
-        let pr = run_with_backend(&p, &p.assets[0], &sk, &fake).unwrap().statement.predicate;
+        let pr = run_with_backend(&p, &p.assets[0], &sk, &fake, None).unwrap().statement.predicate;
         assert_eq!(pr.verdict, Verdict::Fail);
         assert!(!pr.rpo.met);
         assert!(pr.failures.iter().any(|f| f.contains("in the future")), "{:?}", pr.failures);
@@ -417,7 +499,7 @@ path = "/f"
         let sk = SigningKey::generate(&mut rand::rngs::OsRng);
         let fake = Fake { seen_mode: 0.into(), fail_restore: false, age_hours: 0 };
         for _ in 0..2 {
-            let pr = run_with_backend(&p, &p.assets[0], &sk, &fake).unwrap().statement.predicate;
+            let pr = run_with_backend(&p, &p.assets[0], &sk, &fake, None).unwrap().statement.predicate;
             let sel = &pr.selection;
             assert_eq!(sel.seed, derive_seed("a", pr.chain.previous.as_deref(), &sel.candidates_digest));
             assert_eq!(sel.candidates_digest, attest::digest_bytes(sel.candidate_ids.join("\n").as_bytes()));

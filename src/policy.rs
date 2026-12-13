@@ -104,6 +104,22 @@ pub struct RekorConfig {
     /// the entry is published, so allow several seconds.
     #[serde(with = "hduration::option", default)]
     pub timeout: Option<Duration>,
+    /// RFC 3161 timestamp authority: each receipt also gets a signed time.
+    #[serde(default)]
+    pub tsa: Option<TsaConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TsaConfig {
+    /// The TSA's RFC 3161 endpoint, e.g.
+    /// `https://timestamp.sigstore.dev/api/v1/timestamp`.
+    pub url: String,
+    /// The TSA's certificate chain (PEM, leaf first, root last), pinned:
+    /// tokens are trusted only if they verify against it.
+    pub cert_chain: PathBuf,
+    #[serde(with = "hduration::option", default)]
+    pub timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -121,6 +137,46 @@ pub struct Asset {
     pub drill: DrillConfig,
     #[serde(rename = "check", default)]
     pub checks: Vec<Check>,
+    /// Defaults for `backdrill cleanpoint`; command-line flags override.
+    #[serde(default)]
+    pub cleanpoint: CleanpointConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanpointConfig {
+    /// Examine at most this many of the newest snapshots.
+    #[serde(default = "default_cp_limit")]
+    pub limit: usize,
+    /// Changed files to restore and measure per snapshot pair (0: none).
+    #[serde(default = "default_cp_samples")]
+    pub samples: usize,
+    /// Bits per byte at or above which content counts as encrypted.
+    #[serde(default = "default_entropy_bits")]
+    pub threshold_bits: f64,
+    /// Absolute path globs left out of the comparison (`*` within one path
+    /// component, `**` across components), e.g. caches that churn daily.
+    #[serde(default)]
+    pub ignore: Vec<String>,
+}
+
+impl Default for CleanpointConfig {
+    fn default() -> Self {
+        Self {
+            limit: default_cp_limit(),
+            samples: default_cp_samples(),
+            threshold_bits: default_entropy_bits(),
+            ignore: vec![],
+        }
+    }
+}
+
+fn default_cp_limit() -> usize {
+    30
+}
+
+fn default_cp_samples() -> usize {
+    20
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -234,6 +290,10 @@ pub enum Pick {
     Random,
     /// The oldest snapshot: proves the far end of retention.
     Oldest,
+    /// One snapshot named by the operator (`backdrill run --snapshot`),
+    /// e.g. a clean point during an incident. Never valid in a policy, and
+    /// such runs do not count towards compliance.
+    Pinned,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -367,6 +427,9 @@ impl Policy {
             }
             if let Some(r) = &a.rekor {
                 crate::rekor::validate_url(&r.url).context("evidence.anchor.rekor.url")?;
+                if let Some(t) = &r.tsa {
+                    crate::rekor::validate_url(&t.url).context("evidence.anchor.rekor.tsa.url")?;
+                }
             }
         }
         let mut names = HashSet::new();
@@ -379,6 +442,19 @@ impl Policy {
             }
             if a.drill.pick.is_empty() {
                 bail!("asset {}: drill.pick must not be empty", a.name);
+            }
+            let cp = &a.cleanpoint;
+            if cp.limit < 2 {
+                bail!("asset {}: cleanpoint.limit must be at least 2", a.name);
+            }
+            if !(0.0..=8.0).contains(&cp.threshold_bits) {
+                bail!("asset {}: cleanpoint.threshold_bits must be between 0 and 8", a.name);
+            }
+            if let Some(g) = cp.ignore.iter().find(|g| !(g.starts_with('/') || g.starts_with("**"))) {
+                bail!("asset {}: cleanpoint.ignore {g:?} must be an absolute path glob (or start with **)", a.name);
+            }
+            if a.drill.pick.contains(&Pick::Pinned) {
+                bail!("asset {}: drill.pick cannot be \"pinned\"; use `backdrill run --snapshot`", a.name);
             }
             let sources: Vec<(&str, bool)> = match &a.source {
                 Source::Restic(r) => vec![
@@ -483,6 +559,35 @@ mod tests {
         let base = "[evidence]\ndir = \"/ev\"\nsigning_key = \"/k\"\n\n[evidence.anchor]\n";
         let p: Policy = toml::from_str(&format!("{base}{anchor_toml}\n"))?;
         p.validate()
+    }
+
+    fn with_asset(extra: &str) -> Result<Policy> {
+        let base = "[evidence]\ndir = \"/ev\"\nsigning_key = \"/k\"\n\n[[asset]]\nname = \"a\"\n\
+                    [asset.slo]\nrpo = \"1h\"\ntest_interval = \"7d\"\n\
+                    [asset.source]\ntype = \"restic\"\nrepository = \"/r\"\n";
+        let p: Policy = toml::from_str(&format!("{base}{extra}\n"))?;
+        p.validate()?;
+        Ok(p)
+    }
+
+    #[test]
+    fn pinned_is_not_a_policy_pick() {
+        assert!(with_asset("[asset.drill]\npick = [\"latest\"]").is_ok());
+        let e = with_asset("[asset.drill]\npick = [\"pinned\"]").unwrap_err();
+        assert!(format!("{e:#}").contains("run --snapshot"), "{e:#}");
+    }
+
+    #[test]
+    fn cleanpoint_settings() {
+        let p = with_asset("").unwrap();
+        assert_eq!((p.assets[0].cleanpoint.limit, p.assets[0].cleanpoint.samples), (30, 20));
+        let p = with_asset("[asset.cleanpoint]\nlimit = 10\nignore = [\"/srv/cache/**\", \"**/*.tmp\"]").unwrap();
+        assert_eq!(p.assets[0].cleanpoint.limit, 10);
+        assert_eq!(p.assets[0].cleanpoint.threshold_bits, 7.5);
+        assert!(with_asset("[asset.cleanpoint]\nlimit = 1").is_err());
+        assert!(with_asset("[asset.cleanpoint]\nthreshold_bits = 9.0").is_err());
+        assert!(with_asset("[asset.cleanpoint]\nignore = [\"cache/*\"]").is_err());
+        assert!(with_asset("[asset.cleanpoint]\nsampels = 3").is_err(), "unknown keys are refused");
     }
 
     #[test]

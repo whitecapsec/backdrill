@@ -21,12 +21,40 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use crate::attest::{self, Statement, Subject};
 use crate::backend::{Backend, FileMeta, Snapshot};
 use crate::checks::entropy;
+use crate::evidence::{BackendInfo, Runner};
+
+/// in-toto predicate type of a signed clean-point report.
+pub const PREDICATE_TYPE: &str = "https://github.com/rootbid/fix-bt/blob/main/docs/predicate-clean-point-v1.md";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub limit: usize,
+    pub samples: usize,
+    pub threshold_bits: f64,
+    #[serde(default)]
+    pub ignore: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanPointPredicate {
+    pub asset: String,
+    pub generated_at: DateTime<Utc>,
+    pub runner: Runner,
+    pub backend: BackendInfo,
+    pub settings: Settings,
+    pub report: Report,
+}
+
+pub type CleanPointStatement = Statement<CleanPointPredicate>;
 
 pub struct Options {
     /// Examine at most this many of the newest snapshots.
@@ -39,9 +67,40 @@ pub struct Options {
     pub timeout: Duration,
     /// Where sample restores go (a private temporary directory inside).
     pub scratch: PathBuf,
+    /// Path globs left out of the comparison (see [`glob_match`]).
+    pub ignore: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// Match an absolute path against a glob: `**` spans any number of path
+/// components (including none), `*` any run of characters within one
+/// component, `?` one character; everything else is literal.
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    fn segment(p: &[char], s: &[char]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some('*'), _) => segment(&p[1..], s) || (!s.is_empty() && segment(p, &s[1..])),
+            (Some('?'), Some(_)) => segment(&p[1..], &s[1..]),
+            (Some(a), Some(b)) if a == b => segment(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    fn parts(p: &[&str], s: &[&str]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(&"**"), _) => parts(&p[1..], s) || (!s.is_empty() && parts(p, &s[1..])),
+            (Some(a), Some(b)) => {
+                let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+                segment(&a, &b) && parts(&p[1..], &s[1..])
+            }
+            _ => false,
+        }
+    }
+    let p: Vec<&str> = pattern.trim_start_matches('/').split('/').collect();
+    let s: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    parts(&p, &s)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapRef {
     pub id: String,
     pub time: DateTime<Utc>,
@@ -56,7 +115,7 @@ impl SnapRef {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Signal {
     /// Newly added files whose name looks like a ransom note.
@@ -102,7 +161,7 @@ impl Signal {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transition {
     pub snapshot: SnapRef,
     pub previous: SnapRef,
@@ -117,11 +176,11 @@ pub struct Transition {
     pub signals: Vec<Signal>,
     pub suspicious: bool,
     /// Why the content sample could not be taken, if it failed.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub asset: String,
     /// Snapshots examined, oldest first: the baseline plus one per transition.
@@ -245,7 +304,13 @@ pub fn run(asset: &str, backend: &dyn Backend, opts: &Options) -> Result<Report>
     let mut notes = Vec::new();
     let snaps = pick_series(backend.snapshots()?, opts.limit, &mut notes);
     let mut sampler = RestoreSampler { backend, scratch: &opts.scratch, timeout: opts.timeout };
-    analyze(asset, &snaps, |s| backend.list_files(s), &mut sampler, opts, notes)
+    let ignore = &opts.ignore;
+    let list = |s: &Snapshot| {
+        let mut files = backend.list_files(s)?;
+        files.retain(|f| !ignore.iter().any(|g| glob_match(g, &f.path)));
+        Ok(files)
+    };
+    analyze(asset, &snaps, list, &mut sampler, opts, notes)
 }
 
 /// Diff of two listings, by path.
@@ -601,6 +666,85 @@ pub fn render_text(r: &Report) -> String {
     s
 }
 
+/// The signed form of a report. Subjects are the clean point and the onset
+/// snapshots (the predicate says which is which); with neither, the asset.
+pub fn statement(r: &Report, backend: &dyn Backend, opts: &Options) -> CleanPointStatement {
+    let location = backend.location();
+    let mut subject: Vec<Subject> = [&r.clean_point, &r.onset]
+        .into_iter()
+        .flatten()
+        .map(|s| Subject {
+            name: format!("{}:{}#{}", backend.kind(), location, s.id),
+            digest: BTreeMap::from([(backend.id_digest().to_string(), s.id.clone())]),
+        })
+        .collect();
+    if subject.is_empty() {
+        use sha2::{Digest, Sha256};
+        subject.push(Subject {
+            name: format!("backdrill-asset:{}", r.asset),
+            digest: BTreeMap::from([("sha256".to_string(), hex::encode(Sha256::digest(r.asset.as_bytes())))]),
+        });
+    }
+    Statement {
+        type_: attest::STATEMENT_TYPE.into(),
+        subject,
+        predicate_type: PREDICATE_TYPE.into(),
+        predicate: CleanPointPredicate {
+            asset: r.asset.clone(),
+            generated_at: Utc::now(),
+            runner: Runner {
+                tool: "backdrill".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                host: crate::drill::hostname(),
+            },
+            backend: BackendInfo {
+                kind: backend.kind().into(),
+                version: backend.version().unwrap_or_else(|_| "unknown".into()),
+                location,
+            },
+            settings: Settings {
+                limit: opts.limit,
+                samples: opts.samples,
+                threshold_bits: opts.threshold_bits,
+                ignore: opts.ignore.clone(),
+            },
+            report: r.clone(),
+        },
+    }
+}
+
+/// Sign `st` and write the DSSE envelope to a new file at `path`.
+pub fn write_signed(path: &Path, st: &CleanPointStatement, sk: &ed25519_dalek::SigningKey) -> Result<()> {
+    use std::io::Write;
+    let env = attest::sign(&serde_json::to_vec(st)?, sk);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(&serde_json::to_vec_pretty(&env)?)?;
+    f.write_all(b"\n")?;
+    Ok(())
+}
+
+/// Check a decoded, signature-verified payload is a clean-point statement.
+pub fn parse_statement(payload: &[u8]) -> Result<CleanPointStatement> {
+    let st: CleanPointStatement = serde_json::from_slice(payload).context("parsing clean-point statement")?;
+    if st.type_ != attest::STATEMENT_TYPE {
+        bail!("unexpected statement _type {:?}", st.type_);
+    }
+    if st.predicate_type != PREDICATE_TYPE {
+        bail!("unexpected predicateType {:?}", st.predicate_type);
+    }
+    if st.subject.is_empty() {
+        bail!("statement has no subject");
+    }
+    if st.predicate.asset != st.predicate.report.asset {
+        bail!("predicate asset {:?} differs from its report's", st.predicate.asset);
+    }
+    Ok(st)
+}
+
 /// Fail early on options that cannot work.
 pub fn check_options(opts: &Options) -> Result<()> {
     if opts.limit < 2 {
@@ -675,6 +819,7 @@ mod tests {
             threshold_bits: 7.5,
             timeout: Duration::from_secs(60),
             scratch: std::env::temp_dir(),
+            ignore: vec![],
         }
     }
 
@@ -832,6 +977,20 @@ mod tests {
         other.time = snap(5).time;
         let picked = pick_series(vec![other, snap(1), snap(2)], 30, &mut vec![]);
         assert_eq!(picked.len(), 1);
+    }
+
+    #[test]
+    fn globs() {
+        assert!(glob_match("/srv/cache/**", "/srv/cache/a/b.bin"));
+        assert!(glob_match("/srv/cache/**", "/srv/cache"));
+        assert!(!glob_match("/srv/cache/**", "/srv/cached/x"));
+        assert!(glob_match("**/*.tmp", "/a/b/c.tmp"));
+        assert!(glob_match("**/*.tmp", "/c.tmp"));
+        assert!(!glob_match("**/*.tmp", "/a/c.tmp.txt"));
+        assert!(glob_match("/var/log/app-?.log", "/var/log/app-1.log"));
+        assert!(!glob_match("/var/*/x", "/var/a/b/x"));
+        assert!(glob_match("/var/**/x", "/var/a/b/x"));
+        assert!(glob_match("/d/w[1]/f", "/d/w[1]/f"), "brackets are literal");
     }
 
     #[test]
