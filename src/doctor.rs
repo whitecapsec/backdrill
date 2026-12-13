@@ -80,11 +80,16 @@ pub fn run(policy_path: &Path) -> Vec<Finding> {
             "global",
             "no evidence.anchor: someone with access to this host could delete the newest runs undetected",
         ),
-        Some(a) => match (&a.dir, &a.command) {
-            (Some(d), _) => writable_dir(&mut out, "anchor dir", d),
-            (_, Some(_)) => out.ok("global", "anchor command configured (exercised on the next run)"),
-            _ => {}
-        },
+        Some(a) => {
+            match (&a.dir, &a.command) {
+                (Some(d), _) => writable_dir(&mut out, "anchor dir", d),
+                (_, Some(_)) => out.ok("global", "anchor command configured (exercised on the next run)"),
+                _ => {}
+            }
+            if let Some(r) = &a.rekor {
+                rekor_checks(&mut out, r, a.dir.is_some());
+            }
+        }
     }
     let scratch = policy.evidence.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
     writable_dir(&mut out, "scratch dir", &scratch);
@@ -115,6 +120,31 @@ fn signing_key(policy: &Policy, out: &mut Out) -> Option<ed25519_dalek::Verifyin
             .warn("global", format!("no {}: `status`, `report` and auditors need the public key", pub_path.display())),
     }
     Some(vk)
+}
+
+fn rekor_checks(out: &mut Out, r: &crate::policy::RekorConfig, has_dir: bool) {
+    match crate::rekor::LogKey::load(r) {
+        Ok(log) => out.ok(
+            "global",
+            format!(
+                "Rekor log {} configured; checkpoint key loads (origin {:?}); exercised on the next run",
+                r.url, log.origin
+            ),
+        ),
+        Err(e) => out.fail("global", format!("Rekor log key: {e:#}")),
+    }
+    let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"].iter().any(|p| r.url.starts_with(p));
+    if r.url.starts_with("http://") && !local {
+        out.warn("global", format!("Rekor URL {} is plain http", r.url));
+    }
+    if !has_dir {
+        out.warn(
+            "global",
+            "Rekor receipts alone cannot show that the newest runs were deleted (with their receipts): \
+             also set evidence.anchor.dir on write-once storage, or watch the log for the runner key \
+             and alert on backdrill_anchor_rekor_log_index",
+        );
+    }
 }
 
 fn writable_dir(out: &mut Out, what: &str, dir: &Path) {

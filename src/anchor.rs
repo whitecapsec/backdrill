@@ -152,6 +152,69 @@ pub fn check(entries: &[Entry], anchors: &[Anchor]) -> Result<u64> {
     Ok(anchors.last().map_or(0, |a| a.sequence))
 }
 
+/// What checking a ledger against Rekor receipts established.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RekorChecked {
+    /// Highest sequence with a verified receipt (0 if none).
+    pub through: u64,
+    /// Log index of that receipt.
+    pub log_index: Option<u64>,
+    pub receipts: usize,
+    /// Ledger entries without a receipt (logging failed, or the run predates
+    /// Rekor anchoring). Not a failure: a missing receipt for a run that is
+    /// still in the ledger hides nothing.
+    pub unreceipted: usize,
+}
+
+/// Check verified ledger entries against their Rekor receipts: every receipt
+/// must verify, and must match the ledger entry at its sequence.
+pub fn check_rekor(
+    ledger_dir: &Path,
+    entries: &[Entry],
+    asset: &str,
+    runner_keys: &[ed25519_dalek::VerifyingKey],
+    log: &crate::rekor::LogKey,
+) -> Result<RekorChecked> {
+    let verified = crate::rekor::verified_anchors(ledger_dir, asset, runner_keys, log)?;
+    let anchors: Vec<Anchor> = verified.iter().map(|(a, _)| a.clone()).collect();
+    let through = check(entries, &anchors).context("Rekor receipts")?;
+    Ok(RekorChecked {
+        through,
+        log_index: verified.last().map(|(_, i)| *i),
+        receipts: verified.len(),
+        unreceipted: entries.len().saturating_sub(verified.len()),
+    })
+}
+
+/// Results of checking every anchor the policy configures.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Checked {
+    /// Highest sequence anchored in the `dir` store, when one is configured.
+    pub dir: Option<u64>,
+    pub rekor: Option<RekorChecked>,
+}
+
+/// Check a ledger against every anchor in the policy that can be read back
+/// (a `dir` store and Rekor receipts; a `command` anchor cannot).
+pub fn check_configured(
+    cfg: Option<&AnchorConfig>,
+    ledger_dir: &Path,
+    asset: &str,
+    entries: &[Entry],
+    runner_keys: &[ed25519_dalek::VerifyingKey],
+) -> Result<Checked> {
+    let mut out = Checked::default();
+    let Some(cfg) = cfg else { return Ok(out) };
+    if let Some(dir) = &cfg.dir {
+        out.dir = Some(check(entries, &load(dir, asset)?)?);
+    }
+    if let Some(r) = &cfg.rekor {
+        let log = crate::rekor::LogKey::load(r)?;
+        out.rekor = Some(check_rekor(ledger_dir, entries, asset, runner_keys, &log)?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,7 +234,7 @@ mod tests {
     }
 
     fn anchor_all(l: &Ledger, sk: &SigningKey, store: &Path) {
-        let cfg = AnchorConfig { dir: Some(store.to_path_buf()), command: None, timeout: None };
+        let cfg = AnchorConfig { dir: Some(store.to_path_buf()), command: None, timeout: None, rekor: None };
         for e in l.verify("db", &[sk.verifying_key()]).unwrap() {
             publish(&cfg, &Anchor::for_entry(&e.statement, &e.digest, "k"), store).unwrap();
         }
@@ -213,7 +276,7 @@ mod tests {
         let (d, l, sk) = ledger_with(1);
         let store = d.path().join("anchors");
         anchor_all(&l, &sk, &store);
-        let cfg = AnchorConfig { dir: Some(store.clone()), command: None, timeout: None };
+        let cfg = AnchorConfig { dir: Some(store.clone()), command: None, timeout: None, rekor: None };
         let e = &l.verify("db", &[sk.verifying_key()]).unwrap()[0];
         assert!(publish(&cfg, &Anchor::for_entry(&e.statement, "sha256:other", "k"), &store).is_err());
 
@@ -225,6 +288,7 @@ mod tests {
                 o = out.display()
             )),
             timeout: None,
+            rekor: None,
         };
         publish(&cfg, &Anchor::for_entry(&e.statement, &e.digest, "k"), d.path()).unwrap();
         assert_eq!(load(&out, "db").unwrap().len(), 1);

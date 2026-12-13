@@ -27,6 +27,8 @@ pub struct Outcome {
     pub digest: String,
     /// `None`: no anchor configured. `Some(Err)`: publishing failed.
     pub anchor: Option<std::result::Result<String, String>>,
+    /// Rekor log index of this run's receipt, when it was logged.
+    pub rekor_log_index: Option<u64>,
 }
 
 pub fn run_asset(policy: &Policy, asset: &Asset, sk: &SigningKey) -> Result<Outcome> {
@@ -160,12 +162,32 @@ pub fn run_with_backend(policy: &Policy, asset: &Asset, sk: &SigningKey, backend
     let path = ledger.append(&lock, &statement, sk)?;
     let digest = attest::digest_bytes(&std::fs::read(&path)?);
     // Anchor while still holding the lock, so anchors land in chain order.
-    let anchor = policy.evidence.anchor.as_ref().map(|cfg| {
+    let mut rekor_log_index: Option<u64> = None;
+    let anchor = policy.evidence.anchor.as_ref().map(|cfg| -> std::result::Result<String, String> {
         let a = crate::anchor::Anchor::for_entry(&statement, &digest, &attest::keyid(&sk.verifying_key()));
-        crate::anchor::publish(cfg, &a, &scratch_base).map_err(|e| format!("{e:#}"))
+        let mut published = Vec::new();
+        if cfg.dir.is_some() || cfg.command.is_some() {
+            published.push(crate::anchor::publish(cfg, &a, &scratch_base).map_err(|e| format!("{e:#}"))?);
+        }
+        if let Some(rcfg) = &cfg.rekor {
+            let logged = crate::rekor::LogKey::load(rcfg)
+                .and_then(|log| crate::rekor::publish(rcfg, &log, &a, sk))
+                .and_then(|r| {
+                    let idx: Option<u64> = r.transparency_log_entry["logIndex"].as_str().and_then(|s| s.parse().ok());
+                    crate::rekor::write_receipt(&path, &r).map(|p| (p, idx))
+                })
+                .map_err(|e| format!("Rekor: {e:#}"))?;
+            rekor_log_index = logged.1;
+            published.push(format!(
+                "Rekor log index {} (receipt {})",
+                logged.1.map_or("?".into(), |i| i.to_string()),
+                logged.0.display()
+            ));
+        }
+        Ok(published.join("; "))
     });
     drop(lock);
-    Ok(Outcome { statement, path, digest, anchor })
+    Ok(Outcome { statement, path, digest, anchor, rekor_log_index })
 }
 
 /// `seed = first 8 bytes (big-endian) of SHA-256("backdrill-seed-v1\n" +

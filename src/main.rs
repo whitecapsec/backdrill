@@ -76,6 +76,13 @@ enum Cmd {
         /// the ledger against, detecting deleted or rewritten runs.
         #[arg(long, requires = "ledger")]
         anchors: Option<PathBuf>,
+        /// Rekor log public key (PEM, Ed25519): verify the Rekor receipts kept
+        /// in the ledger and check them against it.
+        #[arg(long, requires_all = ["ledger", "rekor_origin"])]
+        rekor_key: Option<PathBuf>,
+        /// The Rekor log's checkpoint origin, e.g. log2025-1.rekor.sigstore.dev.
+        #[arg(long, requires = "rekor_key")]
+        rekor_origin: Option<String>,
         /// Individual `.dsse.json` envelope files.
         files: Vec<PathBuf>,
     },
@@ -164,8 +171,18 @@ fn real_main() -> Result<ExitCode> {
             }
             Ok(if st.iter().all(|s| s.compliant) { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
-        Cmd::Verify { pubkey, ledger, anchors, files } => {
+        Cmd::Verify { pubkey, ledger, anchors, rekor_key, rekor_origin, files } => {
             let keys = load_keys(&pubkey)?;
+            let rekor_log = match (&rekor_key, &rekor_origin) {
+                (Some(k), Some(o)) => {
+                    let pem = std::fs::read_to_string(k).with_context(|| format!("reading {}", k.display()))?;
+                    Some(backdrill::rekor::LogKey {
+                        origin: o.clone(),
+                        key: backdrill::rekor::parse_ed25519_pem(&pem).with_context(|| format!("{}", k.display()))?,
+                    })
+                }
+                _ => None,
+            };
             if ledger.is_none() && files.is_empty() {
                 bail!("give envelope files or --ledger DIR");
             }
@@ -224,16 +241,34 @@ fn real_main() -> Result<ExitCode> {
                             }
                             None => None,
                         };
-                        Ok((entries, anchored))
+                        let rekor = match &rekor_log {
+                            Some(log) => Some(backdrill::anchor::check_rekor(&dir, &entries, &a, &keys, log)?),
+                            None => None,
+                        };
+                        Ok((entries, anchored, rekor))
                     });
                     match checked {
-                        Ok((entries, anchored)) => println!(
-                            "ok   {a}: {} run(s), head {}{}",
+                        Ok((entries, anchored, rekor)) => println!(
+                            "ok   {a}: {} run(s), head {}{}{}",
                             entries.len(),
                             entries.last().map(|e| e.digest.as_str()).unwrap_or("-"),
                             match anchored {
                                 Some(0) => ", NO anchors found".to_string(),
                                 Some(n) => format!(", anchored through sequence {n}"),
+                                None => String::new(),
+                            },
+                            match rekor {
+                                Some(r) if r.receipts == 0 => ", NO Rekor receipts found".to_string(),
+                                Some(r) => format!(
+                                    ", Rekor receipts through sequence {} (log index {}){}",
+                                    r.through,
+                                    r.log_index.unwrap_or(0),
+                                    if r.unreceipted > 0 {
+                                        format!(", {} run(s) without a receipt", r.unreceipted)
+                                    } else {
+                                        String::new()
+                                    }
+                                ),
                                 None => String::new(),
                             }
                         ),
@@ -255,14 +290,18 @@ fn real_main() -> Result<ExitCode> {
                 .iter()
                 .map(|a| {
                     // Anchored ledgers must also match their anchors to count.
-                    let mut anchored = None;
+                    let mut checked = backdrill::anchor::Checked::default();
                     let entries = l.verify(&a.name, &keys).and_then(|e| {
-                        if let Some(dir) = policy.evidence.anchor.as_ref().and_then(|x| x.dir.as_ref()) {
-                            anchored = Some(backdrill::anchor::check(&e, &backdrill::anchor::load(dir, &a.name)?)?);
-                        }
+                        checked = backdrill::anchor::check_configured(
+                            policy.evidence.anchor.as_ref(),
+                            &policy.evidence.dir,
+                            &a.name,
+                            &e,
+                            &keys,
+                        )?;
                         Ok(e)
                     });
-                    report::AssetLedger { asset: a.name.clone(), entries, anchored }
+                    report::AssetLedger { asset: a.name.clone(), entries, anchored: checked.dir, rekor: checked.rekor }
                 })
                 .collect();
             let now = chrono::Utc::now();
@@ -317,6 +356,7 @@ fn cmd_run(config: &Path, only: &[String], json: bool) -> Result<ExitCode> {
                 last_success: verified.as_ref().ok().and_then(|e| metrics::last_success(e)),
                 ledger_valid: verified.is_ok(),
                 anchored: out.anchor.as_ref().map(|r| r.is_ok()),
+                rekor_log_index: out.rekor_log_index,
             });
             if let Err(e) = metrics::write(dir, &asset.name, &body) {
                 eprintln!("backdrill: warning: writing metrics for {}: {e:#}", asset.name);

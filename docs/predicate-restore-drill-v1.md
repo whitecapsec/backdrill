@@ -75,5 +75,16 @@ Limits, stated plainly:
    `backdrill status` then fail if the ledger ends before the newest anchor or
    if an anchored entry's digest changed. Anchors are unsigned: their trust is
    the storage's refusal to rewrite.
-3. A future version will support Sigstore keyless signing and SCITT
-   transparency receipts; the predicate is designed to carry over unchanged.
+3. With `[evidence.anchor.rekor]`, the same anchor record is also logged in a
+   Rekor v2 transparency log as a `hashedrekord` entry: its SHA-512 digest
+   and an Ed25519ph signature by the runner key (`PKIX_ED25519_PH`). The
+   receipt, `<sequence>-<run>.rekor.json` beside the ledger entry, holds the
+   exact anchor bytes and the log's `TransparencyLogEntry`. A verifier
+   rebuilds the log leaf from the anchor (RFC 8785 canonical entry, RFC 6962
+   leaf hash), checks the runner's signature, the inclusion proof and the
+   log's signed checkpoint, then applies the same truncation and rewrite
+   checks as for an anchor store. Receipts carry no timestamp, and because
+   Rekor v2 has no search, deleting the newest run together with its receipt
+   is detected only by watching the log or by a write-once anchor store.
+4. A future version will add RFC 3161 timestamps to receipts and Sigstore
+   keyless signing; the predicate is designed to carry over unchanged.

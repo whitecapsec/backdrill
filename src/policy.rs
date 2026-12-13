@@ -62,7 +62,8 @@ pub struct EvidenceConfig {
     pub anchor: Option<AnchorConfig>,
 }
 
-/// Exactly one of `dir` or `command`.
+/// At most one of `dir` or `command`, plus an optional `rekor` log. At
+/// least one of the three.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnchorConfig {
@@ -75,6 +76,32 @@ pub struct AnchorConfig {
     /// BACKDRILL_DIGEST too.
     #[serde(default)]
     pub command: Option<String>,
+    #[serde(with = "hduration::option", default)]
+    pub timeout: Option<Duration>,
+    /// A Rekor v2 transparency log. Each ledger head's anchor is signed with
+    /// the runner key and logged there; the returned receipt is kept next to
+    /// the ledger entry and verified offline.
+    #[serde(default)]
+    pub rekor: Option<RekorConfig>,
+}
+
+/// A Rekor v2 (tile-based) transparency log. Only a SHA-512 digest of the
+/// anchor, the runner's signature over it and the runner's public key are
+/// sent: nothing about the asset is readable in the log.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RekorConfig {
+    /// Base URL of the log's write API, e.g. `https://log2025-1.rekor.sigstore.dev`.
+    /// Never defaulted: publishing to a public log is the operator's call.
+    pub url: String,
+    /// The log's checkpoint public key (PEM, Ed25519), used to verify the
+    /// signed checkpoint in every receipt.
+    pub log_public_key: PathBuf,
+    /// Checkpoint origin line. Defaults to the URL's host name.
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// Per-request timeout. Rekor v2 answers only once a checkpoint holding
+    /// the entry is published, so allow several seconds.
     #[serde(with = "hduration::option", default)]
     pub timeout: Option<Duration>,
 }
@@ -332,8 +359,14 @@ impl Policy {
 
     pub fn validate(&self) -> Result<()> {
         if let Some(a) = &self.evidence.anchor {
-            if a.dir.is_some() == a.command.is_some() {
-                bail!("evidence.anchor: set exactly one of `dir` or `command`");
+            if a.dir.is_some() && a.command.is_some() {
+                bail!("evidence.anchor: set at most one of `dir` or `command`");
+            }
+            if a.dir.is_none() && a.command.is_none() && a.rekor.is_none() {
+                bail!("evidence.anchor: set `dir`, `command` or `rekor`");
+            }
+            if let Some(r) = &a.rekor {
+                crate::rekor::validate_url(&r.url).context("evidence.anchor.rekor.url")?;
             }
         }
         let mut names = HashSet::new();
@@ -444,6 +477,23 @@ mod tests {
         assert!(snapshot_rel("/../etc/passwd").is_err());
         assert!(snapshot_rel("a/../../b").is_err());
         assert_eq!(snapshot_rel("/var/backup/x").unwrap(), PathBuf::from("var/backup/x"));
+    }
+
+    fn with_anchor(anchor_toml: &str) -> Result<()> {
+        let base = "[evidence]\ndir = \"/ev\"\nsigning_key = \"/k\"\n\n[evidence.anchor]\n";
+        let p: Policy = toml::from_str(&format!("{base}{anchor_toml}\n"))?;
+        p.validate()
+    }
+
+    #[test]
+    fn anchor_combinations() {
+        let rekor = "[evidence.anchor.rekor]\nurl = \"https://log.example\"\nlog_public_key = \"/k.pem\"";
+        with_anchor(&format!("{rekor}\n")).expect("rekor alone");
+        assert!(with_anchor(&format!("dir = \"/a\"\n{rekor}")).is_ok(), "dir plus rekor");
+        assert!(with_anchor("dir = \"/a\"\ncommand = \"true\"").is_err(), "dir and command");
+        assert!(with_anchor("timeout = \"1m\"").is_err(), "nothing to anchor to");
+        let bad = "[evidence.anchor.rekor]\nurl = \"https://u:p@log.example\"\nlog_public_key = \"/k.pem\"";
+        assert!(with_anchor(bad).is_err(), "credentials in the URL");
     }
 
     #[test]
