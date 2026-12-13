@@ -86,7 +86,7 @@ backdrill doctor -c /etc/backdrill/backdrill.toml
 ```
 
 Auditors verify independently with only the public key and a copy of the
-anchor store:
+anchor store (add `--rekor-key` and `--rekor-origin` to check Rekor receipts):
 
 ```bash
 backdrill verify --pubkey runner.pub --ledger /var/lib/backdrill/evidence --anchors ./anchors
@@ -132,16 +132,18 @@ fails fast while the first holds the asset's ledger lock.
 - **Evidence** limits: a signature proves who said it, not that it is true.
   The hash chain catches removed or edited past runs; deleting the *newest*
   runs is caught only with `[evidence.anchor]`, which publishes every ledger
-  head to write-once storage (see below and the
-  [format spec](docs/predicate-restore-drill-v1.md#chain-semantics-and-limits)).
+  head to write-once storage and, optionally, to a Rekor transparency log
+  with offline-verifiable receipts (see [install](docs/install.md#transparency-log-rekor)
+  and the [format spec](docs/predicate-restore-drill-v1.md#chain-semantics-and-limits)).
 
 ## Status
 
 v0.3: restic, Kopia and Borg 1.x backends; local checks and local Postgres;
-`doctor` pre-flight; anchoring to write-once storage; release binaries,
-systemd and Kubernetes packaging. Next, driven by the pilot: Borg 2 and
-pgBackRest backends; container sandboxes; Sigstore keyless signing and
-transparency-log (Rekor/SCITT) anchors.
+`doctor` pre-flight; anchoring to write-once storage and to a Rekor v2
+transparency log; release binaries, systemd and Kubernetes packaging. Next,
+driven by the pilot: clean-point detection; Borg 2 and pgBackRest backends;
+container sandboxes; RFC 3161 timestamps for receipts; Sigstore keyless
+signing.
 
 ## Development
 

@@ -15,6 +15,10 @@ pub struct Snapshot<'a> {
     pub ledger_valid: bool,
     /// `None` when no anchor is configured.
     pub anchored: Option<bool>,
+    /// Rekor log index of the newest run's receipt. Scraped off the drill
+    /// host, its history shows the newest receipt even if the run and its
+    /// receipt are later deleted from the ledger.
+    pub rekor_log_index: Option<u64>,
 }
 
 pub fn render(s: &Snapshot) -> String {
@@ -41,6 +45,9 @@ pub fn render(s: &Snapshot) -> String {
     );
     if let Some(a) = s.anchored {
         g("anchor_success", "1 if the newest ledger head was published to the anchor store.", u8::from(a).to_string());
+    }
+    if let Some(i) = s.rekor_log_index {
+        g("anchor_rekor_log_index", "Rekor log index of the newest ledger head's receipt.", i.to_string());
     }
     g("chain_sequence", "Sequence number of the newest ledger entry.", p.chain.sequence.to_string());
     if let Some(a) = p.rpo.age_seconds {
@@ -93,10 +100,17 @@ mod tests {
     #[test]
     fn renders_gauges() {
         let st = statement("db", Chain { sequence: 3, previous: None }, Verdict::Pass, chrono::Utc::now());
-        let out = render(&Snapshot { statement: &st, last_success: Some(5), ledger_valid: true, anchored: Some(true) });
+        let out = render(&Snapshot {
+            statement: &st,
+            last_success: Some(5),
+            ledger_valid: true,
+            anchored: Some(true),
+            rekor_log_index: Some(41),
+        });
         assert!(out.contains("backdrill_last_run_success{asset=\"db\"} 1"));
         assert!(out.contains("backdrill_chain_sequence{asset=\"db\"} 3"));
         assert!(out.contains("backdrill_anchor_success{asset=\"db\"} 1"));
+        assert!(out.contains("backdrill_anchor_rekor_log_index{asset=\"db\"} 41"));
         assert!(out.contains("backdrill_last_success_timestamp_seconds{asset=\"db\"} 5"));
     }
 }

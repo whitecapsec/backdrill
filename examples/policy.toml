@@ -14,10 +14,18 @@ metrics_dir = "/var/lib/node_exporter/textfile_collector"
 # scratch_dir = "/var/tmp"
 
 # Publish every ledger head somewhere this host cannot rewrite, so deleting
-# the newest (failed) runs is detectable. Set exactly one of dir / command.
+# the newest (failed) runs is detectable. Set at most one of dir / command,
+# optionally plus a Rekor transparency log (below).
 [evidence.anchor]
 # dir = "/mnt/worm/backdrill-anchors"
 command = "aws s3 cp \"$BACKDRILL_ANCHOR_FILE\" \"s3://acme-backdrill-anchors/$BACKDRILL_ASSET/$BACKDRILL_SEQUENCE.json\""
+
+# Optional: also log each head in a Rekor v2 transparency log. Only a digest,
+# the runner's signature and public key are sent; the receipt is kept next to
+# the ledger entry. No default URL: choose the log yourself (docs/install.md).
+# [evidence.anchor.rekor]
+# url = "https://log2025-1.rekor.sigstore.dev"
+# log_public_key = "/etc/backdrill/rekor-log.pub"
 
 [[asset]]
 name = "orders-db"

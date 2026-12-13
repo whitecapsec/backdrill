@@ -141,6 +141,51 @@ With `dir = "/mnt/worm/backdrill-anchors"` (a write-once mount) instead of
 `command`, `backdrill status` and `backdrill report` check the anchors
 automatically.
 
+### Transparency log (Rekor)
+
+backdrill can also log every ledger head in a [Rekor v2](https://github.com/sigstore/rekor-tiles)
+transparency log, alone or next to `dir`/`command`. After each drill it signs
+the anchor record with the runner key (Ed25519ph) and sends the log three
+things: the record's SHA-512 digest, that signature and the runner's public
+key. Nothing readable about the asset leaves the host. The log answers with
+an inclusion proof against a checkpoint it signed; backdrill verifies it on
+the spot and keeps it as `<seq>-<run>.rekor.json` next to the ledger entry.
+
+```toml
+[evidence.anchor.rekor]
+url = "https://log2025-1.rekor.sigstore.dev"
+log_public_key = "/etc/backdrill/rekor-log.pub"   # the log's checkpoint key (PEM, Ed25519)
+# origin = "log2025-1.rekor.sigstore.dev"         # checkpoint origin; defaults to the URL's host
+```
+
+There is no default URL: publishing to a public log is your decision. The
+public Sigstore log rotates to a new URL about every six months; take the
+current Rekor v2 URL and its key from Sigstore's
+[trusted root](https://github.com/sigstore/root-signing/tree/main/targets)
+(`signing_config` and `trusted_root.json`), or run your own rekor-tiles
+instance. A run fails if the entry cannot be logged or its receipt does not
+verify.
+
+Auditors check the receipts offline with the runner's public key and the
+log's key; `status` and `report` do it automatically when the policy
+configures Rekor:
+
+```bash
+backdrill verify --pubkey runner.pub --ledger /var/lib/backdrill/evidence \
+  --rekor-key rekor-log.pub --rekor-origin log2025-1.rekor.sigstore.dev
+```
+
+What a receipt proves: the log committed to exactly this run's anchor,
+signed by this runner, so rewriting the run later (even with a stolen key)
+is detectable by anyone holding the receipt or watching the log. What it does
+not prove: when (Rekor v2 entries carry no timestamp), and that no newer run
+existed. Rekor v2 has no search, so deleting the newest run *together with
+its receipt* is caught only by a write-once `dir` anchor, by watching the
+log for the runner's key (for example with
+[rekor-monitor](https://github.com/sigstore/rekor-monitor)), or by alerting
+when `backdrill_anchor_rekor_log_index` goes backwards in your metrics
+history. `backdrill doctor` warns when Rekor is configured without `dir`.
+
 ## 5. Validate and pre-flight
 
 ```bash
