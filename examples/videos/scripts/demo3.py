@@ -1,0 +1,25 @@
+V = "backdrill verify --pubkey runner.pub --ledger evidence --rekor-key rekor-log.pub --rekor-origin rekor-local --tsa-chain tsa-chain.pem"
+DEMO = {
+    "name": "03-transparency-log-timestamps",
+    "steps": [
+        {"say": "backdrill can log every drill result in a Rekor v2 transparency log, and get an RFC 3161 timestamp for it.",
+         "cmd": "sed -n '/^\\[evidence.anchor/,/^$/p' backdrill.toml", "wait": 7},
+        {"say": "Here both run locally: a rekor-tiles log and Sigstore's timestamp server. The TSA's certificate chain is pinned.",
+         "wait": 6},
+        {"say": "After each drill, only a hash, a signature and the public key leave the host. The receipt is kept next to the evidence.",
+         "cmd": "backdrill run -c backdrill.toml", "wait": 10},
+        {"say": "The next night's run is logged and timestamped too.",
+         "cmd": "backdrill run -c backdrill.toml", "wait": 6},
+        {"say": "A receipt holds the logged anchor, the log's inclusion proof and checkpoint, and the timestamp token.",
+         "cmd": "jq '{anchor, logIndex: .transparencyLogEntry.logIndex, timestamp: (.timestamp[:48] + \"...\")}' evidence/files/00000001-*.rekor.json",
+         "wait": 9},
+        {"say": "Verification is offline. The runner's public key, the log's key and the pinned TSA chain are all an auditor needs.",
+         "cmd": V, "wait": 9},
+        {"say": "Now someone tries to backdate a run by giving it another receipt's timestamp...",
+         "cmd": "jq --arg t \"$(jq -r .timestamp evidence/files/00000002-*.rekor.json)\" '.timestamp = $t' evidence/files/00000001-*.rekor.json > t.json && mv t.json evidence/files/00000001-*.rekor.json",
+         "wait": 3},
+        {"say": "...and it fails: each token covers the exact signature that was logged. Times also may not go backwards.",
+         "cmd": V + "; echo \"exit code $?\"", "wait": 9},
+        {"say": "backdrill: drill results that are publicly logged, timestamped, and verifiable by anyone.", "wait": 3},
+    ],
+}

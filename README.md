@@ -37,7 +37,8 @@ recorded as **failed drills with evidence**, not swallowed.
 
 Prebuilt static Linux binaries, systemd units and Kubernetes manifests: see
 [docs/install.md](docs/install.md). To see what the evidence looks like, read
-the [demo audit pack](examples/demo/) built from real drills.
+the [demo audit pack](examples/demo/) built from real drills. To watch it
+work, see the captioned [demo videos](examples/videos/).
 
 From source:
 

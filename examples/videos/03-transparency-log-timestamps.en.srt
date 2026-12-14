@@ -1,0 +1,35 @@
+1
+00:00:00,000 --> 00:00:09,297
+backdrill can log every drill result in a Rekor v2 transparency log, and get an RFC 3161 timestamp for it.
+
+2
+00:00:09,347 --> 00:00:15,109
+Here both run locally: a rekor-tiles log and Sigstore's timestamp server. The TSA's certificate chain is pinned.
+
+3
+00:00:15,159 --> 00:00:26,533
+After each drill, only a hash, a signature and the public key leave the host. The receipt is kept next to the evidence.
+
+4
+00:00:26,583 --> 00:00:34,084
+The next night's run is logged and timestamped too.
+
+5
+00:00:34,134 --> 00:00:48,855
+A receipt holds the logged anchor, the log's inclusion proof and checkpoint, and the timestamp token.
+
+6
+00:00:48,905 --> 00:01:03,757
+Verification is offline. The runner's public key, the log's key and the pinned TSA chain are all an auditor needs.
+
+7
+00:01:03,807 --> 00:01:15,027
+Now someone tries to backdate a run by giving it another receipt's timestamp...
+
+8
+00:01:15,077 --> 00:01:30,844
+...and it fails: each token covers the exact signature that was logged. Times also may not go backwards.
+
+9
+00:01:30,894 --> 00:01:33,750
+backdrill: drill results that are publicly logged, timestamped, and verifiable by anyone.

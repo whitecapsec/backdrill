@@ -1,0 +1,31 @@
+1
+00:00:00,000 --> 00:00:09,168
+Ransomware hit this file server at some point. The repository holds six nightly snapshots. Which one is safe to restore?
+
+2
+00:00:09,218 --> 00:00:26,775
+cleanpoint compares each snapshot with the one before, and restores a sample of changed files to measure their content.
+
+3
+00:00:26,825 --> 00:00:35,444
+On Dec 13: the same ransom note in three folders, 36 files renamed to .locked, and readable text turned into random bytes.
+
+4
+00:00:35,494 --> 00:00:43,150
+So the clean point is the Dec 12 snapshot. Everything from Dec 13 on is tainted, even the calm-looking Dec 14 one.
+
+5
+00:00:43,200 --> 00:01:04,701
+Sign the finding for the incident record. Anyone with the public key can verify it later.
+
+6
+00:01:04,751 --> 00:01:16,573
+Before restoring, drill the clean point itself: restore it, run the checks, and record signed evidence.
+
+7
+00:01:16,623 --> 00:01:27,100
+The drill is in the signed ledger, but a pinned drill never counts towards compliance: today's backups are still unproven.
+
+8
+00:01:27,150 --> 00:01:29,990
+backdrill cleanpoint: find the last good backup before an attack, and prove it restores.
