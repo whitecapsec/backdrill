@@ -188,6 +188,10 @@ enum Cmd {
     /// Run right before each backup; the `manifest` check verifies restores
     /// against it.
     Manifest { dir: PathBuf },
+    /// Runner side of `[asset.drill.runner]`: one JSON request on stdin,
+    /// one JSON response on stdout.
+    #[command(hide = true)]
+    AgentDrill,
 }
 
 fn main() -> ExitCode {
@@ -442,6 +446,11 @@ fn real_main() -> Result<ExitCode> {
             let args = CleanpointArgs { limit, samples, threshold_bits, timeout, json, sign, record };
             cmd_cleanpoint(&config, &assets, &args)
         }
+        Cmd::AgentDrill => {
+            let r = backdrill::remote::agent()?;
+            outln!("{}", serde_json::to_string(&r)?);
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Manifest { dir } => {
             let w = backdrill::checks::manifest::write(&dir)?;
             outln!("{}: {} files, {} bytes, sha256 {}", w.path.display(), w.files, w.bytes, w.sha256);
@@ -514,14 +523,15 @@ fn cmd_run(config: &Path, only: &[String], json: bool, pinned: Option<&str>) -> 
             );
             for d in &p.drills {
                 outln!(
-                    "  {:?} {} restored {} files / {} bytes in {} ms ({:?}), total {} ms",
+                    "  {:?} {} restored {} files / {} bytes in {} ms ({:?}), total {} ms{}",
                     d.pick,
                     &d.snapshot.id[..12],
                     d.restore.files,
                     d.restore.bytes,
                     d.restore.duration_ms,
                     d.scope,
-                    d.total_ms
+                    d.total_ms,
+                    d.runner.as_ref().map(|r| format!(" on {}", r.host)).unwrap_or_default()
                 );
                 for c in &d.checks {
                     outln!("    [{}] {}: {}", if c.passed { "ok" } else { "FAIL" }, c.kind, c.detail);

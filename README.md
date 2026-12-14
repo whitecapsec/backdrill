@@ -34,6 +34,13 @@ Why this exists, with sources: [docs/market-research.md](docs/market-research.md
 Infrastructure errors (wrong password, repo unreachable, empty repo) are
 recorded as **failed drills with evidence**, not swallowed.
 
+Restores can run on **another host or a fresh container** instead of the
+signing host (`[asset.drill.runner]`, e.g. `ssh dr-host backdrill` or
+`docker run --rm -i ...`): the realistic disaster-recovery case, where the
+engine, password and tools must come from somewhere else. The evidence names
+the host the data was restored on. See
+[the install guide](docs/install.md#9-restoring-on-a-fresh-host).
+
 ## Quick start
 
 Prebuilt static Linux binaries, systemd units and Kubernetes manifests: see

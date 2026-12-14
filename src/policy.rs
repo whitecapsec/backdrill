@@ -321,12 +321,35 @@ pub struct DrillConfig {
     /// Restore only these snapshot paths (sampled restore). Empty = full.
     #[serde(default)]
     pub include: Vec<String>,
+    /// Restore and check somewhere else: another host, a fresh container.
+    #[serde(default)]
+    pub runner: Option<RunnerConfig>,
 }
 
 impl Default for DrillConfig {
     fn default() -> Self {
-        Self { pick: default_pick(), include: vec![] }
+        Self { pick: default_pick(), include: vec![], runner: None }
     }
+}
+
+/// A command prefix that runs `backdrill` on the restore target, e.g.
+/// `["ssh", "-T", "dr-host", "backdrill"]` or
+/// `["docker", "run", "--rm", "-i", "backdrill-dr", "backdrill"]`.
+/// backdrill appends `agent-drill` and talks JSON over stdin/stdout.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerConfig {
+    pub command: Vec<String>,
+    /// Local environment variables to hand to the runner (e.g. read-only
+    /// storage credentials). The repository password is always handed over.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Scratch directory on the runner. Defaults to its temp directory.
+    #[serde(default)]
+    pub scratch_dir: Option<PathBuf>,
+    /// Upper bound for one remote drill (connection, restore and checks).
+    #[serde(with = "hduration::option", default)]
+    pub timeout: Option<Duration>,
 }
 
 fn default_pick() -> Vec<Pick> {
@@ -480,6 +503,18 @@ impl Policy {
             }
             if let Some(g) = cp.ignore.iter().find(|g| !(g.starts_with('/') || g.starts_with("**"))) {
                 bail!("asset {}: cleanpoint.ignore {g:?} must be an absolute path glob (or start with **)", a.name);
+            }
+            if let Some(r) = &a.drill.runner {
+                if r.command.is_empty() || r.command[0].is_empty() {
+                    bail!("asset {}: drill.runner.command must not be empty", a.name);
+                }
+                if let Some(v) = r.env.iter().find(|v| {
+                    v.is_empty()
+                        || v.starts_with(|c: char| c.is_ascii_digit())
+                        || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                }) {
+                    bail!("asset {}: drill.runner.env {v:?} is not an environment variable name", a.name);
+                }
             }
             if a.drill.pick.contains(&Pick::Pinned) {
                 bail!("asset {}: drill.pick cannot be \"pinned\"; use `backdrill run --snapshot`", a.name);

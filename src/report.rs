@@ -913,7 +913,8 @@ fn render_run_row(out: &mut String, e: &Entry) {
             .iter()
             .map(|d| {
                 let age = (p.started_at - d.snapshot.time).num_seconds();
-                format!("{} `{}` (age {})", pick_name(d.pick), cell(short_id(&d.snapshot.id)), fmt_age(age))
+                let on = d.runner.as_ref().map(|r| format!(", restored on {}", cell(&r.host))).unwrap_or_default();
+                format!("{} `{}` (age {}{on})", pick_name(d.pick), cell(short_id(&d.snapshot.id)), fmt_age(age))
             })
             .collect::<Vec<_>>()
             .join("; ")
@@ -1058,6 +1059,7 @@ repository = "/r2"
             checks,
             total_ms,
             rto_met: None,
+            runner: None,
         }
     }
 

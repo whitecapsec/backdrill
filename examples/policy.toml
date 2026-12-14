@@ -67,6 +67,13 @@ pick = ["latest", "random"]
 # Restore only these paths (faster, but such drills cannot claim the RTO).
 # include = ["/var/backups/orders"]
 
+# Restore and check on another host or a fresh container (the real DR case).
+# The password is resolved here and sent over the command's stdin.
+# [asset.drill.runner]
+# command = ["ssh", "-T", "-o", "BatchMode=yes", "backdrill@dr-host", "backdrill"]
+# env = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+# scratch_dir = "/srv/drill"
+
 # Defaults for `backdrill cleanpoint --asset orders-db` (ransomware clean point).
 # [asset.cleanpoint]
 # limit = 30

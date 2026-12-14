@@ -507,6 +507,59 @@ Other gauges: `backdrill_cleanpoint_last_run_timestamp_seconds`,
 `backdrill_cleanpoint_onset_timestamp_seconds`,
 `backdrill_cleanpoint_clean_point_timestamp_seconds`.
 
+## 9. Restoring on a fresh host
+
+A restore on the backup host itself proves less than it seems: the engine,
+the password, the Postgres binaries and the disk are all already there. In a
+real disaster they are not. With a drill runner, backdrill keeps listing,
+picking, signing and anchoring on this host but sends each restore and its
+checks to another machine or a throwaway container:
+
+```toml
+[asset.drill.runner]
+# A command prefix that runs `backdrill` there; `agent-drill` is appended.
+command = ["ssh", "-T", "-o", "BatchMode=yes", "backdrill@dr-host", "backdrill"]
+# Local variables handed to the runner, e.g. read-only storage credentials.
+env = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+scratch_dir = "/srv/drill"   # on the runner; default its temp directory
+timeout = "12h"              # connection + restore + checks; default 24h
+```
+
+A fresh container per drill (nothing survives between drills):
+
+```toml
+command = ["docker", "run", "--rm", "-i", "--network=host",
+           "-v", "/usr/local/bin/backdrill:/usr/local/bin/backdrill:ro",
+           "registry.example.com/dr-image:latest", "backdrill"]
+```
+
+`kubectl exec -i <pod> -- backdrill` or `kubectl run --rm -i ...` work the
+same way.
+
+How it works:
+
+- For each picked snapshot backdrill runs the command with `agent-drill`
+  appended, writes one JSON request to its stdin (the asset's source and
+  checks, the snapshot, and the variables) and reads one JSON result back.
+  Use `ssh -T` with a key and no `SendEnv`, so nothing else leaks.
+- The repository password is resolved **here** (`password_env`,
+  `password_file` or `password_command`) and sent in the request, never on
+  a command line. The runner needs no secret store of its own, only the
+  `backdrill` binary, the backup engine and whatever the checks use
+  (`psql`, `initdb`, ...).
+- Paths in `[asset.source]` (`binary`, Kopia's `config_file` and
+  `cache_dir`) and `scratch_dir` refer to the runner.
+- Restore time, check time and so the RTO are measured on the runner. The
+  evidence names it: each drill carries `runner.host`, `run` prints
+  `on <host>`, and the report says `restored on <host>`.
+- This host still decides the verdict from its own policy, and checks that
+  the runner drilled the requested snapshot with the policy's checks. The
+  runner is trusted to report honestly, as this host is; run it under an
+  account that can do nothing but drills.
+- An unreachable runner, a crash or a timeout is a failed drill on record.
+- `backdrill doctor` checks that the runner answers and runs the same
+  backdrill version. Keep both on the same release.
+
 ## Kubernetes
 
 Manifests are in [`deploy/kubernetes/`](../deploy/kubernetes): namespace,

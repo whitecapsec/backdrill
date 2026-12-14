@@ -484,3 +484,68 @@ fn closed_stdout_does_not_cut_a_run_short() {
     assert_eq!(ledger_entries(&tmp.path().join("evidence/files")).len(), 1);
     assert!(anchors.join("files/00000001.json").exists(), "anchor published despite the closed pipe");
 }
+
+/// `[asset.drill.runner]`: restore and check through a command prefix (here
+/// a scrubbed environment standing in for ssh or a fresh container). The
+/// password travels in the request, the evidence names the runner host, and
+/// a broken runner is a recorded failure.
+#[test]
+fn drill_on_a_separate_runner() {
+    if !have_restic() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("README.txt"), "hello from the source system\n".repeat(50)).unwrap();
+    for i in 0..6 {
+        std::fs::write(data.join(format!("doc{i}.txt")), format!("ledger line {i}\n").repeat(200)).unwrap();
+    }
+    restic(&repo, &["init"]);
+    bd().arg("canary").arg(data.join(".canary")).assert().success();
+    bd().arg("manifest").arg(&data).assert().success();
+    restic(&repo, &["backup", data.to_str().unwrap()]);
+    bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
+    let cfg = write_policy(tmp.path(), &repo, &data);
+    let bin = assert_cmd::cargo::cargo_bin("backdrill");
+    let runner_scratch = tmp.path().join("dr-scratch");
+    let path = std::env::var("PATH").unwrap();
+    let runner = format!(
+        "[asset.drill.runner]\ncommand = [\"env\", \"-i\", \"PATH={path}\", \"HOSTNAME=dr-fresh-host\", \"{}\"]\n\
+         scratch_dir = \"{}\"\ntimeout = \"5m\"\n\n[[asset.check]]\ntype = \"manifest\"\npath = \"{}\"\n",
+        bin.display(),
+        runner_scratch.display(),
+        data.join(".backdrill-manifest").display()
+    );
+    let policy =
+        std::fs::read_to_string(&cfg).unwrap().replace("pick = [\"latest\", \"random\"]\n", "pick = [\"latest\"]\n");
+    std::fs::write(&cfg, policy + &runner).unwrap();
+
+    bd().args(["validate", "-c"]).arg(&cfg).assert().success();
+    bd().args(["run", "-c"])
+        .arg(&cfg)
+        .assert()
+        .success()
+        .stdout(contains("PASS files"))
+        .stdout(contains("on dr-fresh-host"));
+    assert!(runner_scratch.is_dir() && std::fs::read_dir(&runner_scratch).unwrap().next().is_none(), "scratch cleaned");
+    bd().args(["verify", "--pubkey"])
+        .arg(tmp.path().join("runner.pub"))
+        .arg("--ledger")
+        .arg(tmp.path().join("evidence"))
+        .assert()
+        .success();
+    let out = bd().args(["run", "--json", "-c"]).arg(&cfg).assert().success().get_output().stdout.clone();
+    let st: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let d = &st["predicate"]["drills"][0];
+    assert_eq!(d["runner"]["host"], "dr-fresh-host", "{d}");
+    assert_eq!(d["checks"].as_array().unwrap().len(), 6, "{d}");
+    assert!(!String::from_utf8_lossy(&out).contains(PW), "the password must not reach the evidence");
+    bd().args(["report", "-c"]).arg(&cfg).assert().stdout(contains("restored on dr-fresh-host"));
+
+    // A runner that cannot be reached is a failed drill on record.
+    let broken = std::fs::read_to_string(&cfg).unwrap().replace("command = [\"env\"", "command = [\"false\", \"env\"");
+    std::fs::write(&cfg, broken).unwrap();
+    bd().args(["run", "-c"]).arg(&cfg).assert().code(1).stdout(contains("FAIL files"));
+    assert_eq!(ledger_entries(&tmp.path().join("evidence/files")).len(), 3);
+}
