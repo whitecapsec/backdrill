@@ -10,6 +10,36 @@ use backdrill::evidence::{self, Ledger, Verdict};
 use backdrill::policy::Policy;
 use backdrill::{attest, drill, metrics, report, status};
 
+/// Write to stdout, ignoring a closed pipe (`backdrill run | head -1`).
+///
+/// `println!` panics when the reader has gone. Restoring the default SIGPIPE
+/// action instead would kill the process silently, possibly between writing a
+/// ledger entry and publishing its anchor. So output simply stops and the
+/// work finishes; other write errors are reported once on stderr.
+fn emit(args: std::fmt::Arguments) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static GONE: AtomicBool = AtomicBool::new(false);
+    if GONE.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Err(e) = std::io::stdout().lock().write_fmt(args) {
+        GONE.store(true, Ordering::Relaxed);
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("backdrill: warning: writing output: {e}");
+        }
+    }
+}
+
+macro_rules! out {
+    ($($t:tt)*) => { emit(format_args!($($t)*)) };
+}
+
+macro_rules! outln {
+    () => { emit(format_args!("\n")) };
+    ($($t:tt)*) => { emit(format_args!("{}\n", format_args!($($t)*))) };
+}
+
 /// Restore CI for backups: prove they come back, with signed evidence.
 #[derive(Parser)]
 #[command(name = "backdrill", version, about)]
@@ -155,21 +185,21 @@ fn main() -> ExitCode {
 fn real_main() -> Result<ExitCode> {
     match Cli::parse().cmd {
         Cmd::Init => {
-            print!("{}", include_str!("../examples/policy.toml"));
+            out!("{}", include_str!("../examples/policy.toml"));
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Keygen { out } => {
             let vk = attest::generate_keypair(&out)?;
-            println!("wrote {} (secret, 0600) and {}", out.display(), out.with_extension("pub").display());
-            println!("keyid {}", attest::keyid(&vk));
-            println!("Keep the secret key off the backup host if you can; anyone holding it can forge evidence.");
+            outln!("wrote {} (secret, 0600) and {}", out.display(), out.with_extension("pub").display());
+            outln!("keyid {}", attest::keyid(&vk));
+            outln!("Keep the secret key off the backup host if you can; anyone holding it can forge evidence.");
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Doctor { config, strict, json } => {
             use backdrill::doctor::Level;
             let findings = backdrill::doctor::run(&config);
             if json {
-                println!("{}", serde_json::to_string_pretty(&findings)?);
+                outln!("{}", serde_json::to_string_pretty(&findings)?);
             } else {
                 for f in &findings {
                     let tag = match f.level {
@@ -177,7 +207,7 @@ fn real_main() -> Result<ExitCode> {
                         Level::Warn => "warn",
                         Level::Fail => "FAIL",
                     };
-                    println!("[{tag}] {}: {}", f.scope, f.msg);
+                    outln!("[{tag}] {}: {}", f.scope, f.msg);
                 }
             }
             let worst = findings.iter().map(|f| f.level).max().unwrap_or(Level::Ok);
@@ -191,7 +221,7 @@ fn real_main() -> Result<ExitCode> {
                     eprintln!("warning: asset {} has no checks; a drill will only prove that files came back", a.name);
                 }
             }
-            println!("ok: {} asset(s)", p.assets.len());
+            outln!("ok: {} asset(s)", p.assets.len());
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Run { config, assets, json, snapshot } => cmd_run(&config, &assets, json, snapshot.as_deref()),
@@ -200,13 +230,13 @@ fn real_main() -> Result<ExitCode> {
             let keys = trusted_keys(&policy, &pubkey)?;
             let st = status::evaluate(&policy, &keys, chrono::Utc::now());
             if json {
-                println!("{}", serde_json::to_string_pretty(&st)?);
+                outln!("{}", serde_json::to_string_pretty(&st)?);
             } else {
-                println!("{:<24} {:<6} {:>5}  {:<20}  REASON", "ASSET", "OK", "RUNS", "LAST PASS");
+                outln!("{:<24} {:<6} {:>5}  {:<20}  REASON", "ASSET", "OK", "RUNS", "LAST PASS");
                 for s in &st {
                     let last = s.last_pass.map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or("-".into());
                     let ok = if s.compliant { "yes" } else { "NO" };
-                    println!("{:<24} {:<6} {:>5}  {:<20}  {}", s.asset, ok, s.runs, last, s.reason);
+                    outln!("{:<24} {:<6} {:>5}  {:<20}  {}", s.asset, ok, s.runs, last, s.reason);
                 }
             }
             Ok(if st.iter().all(|s| s.compliant) { ExitCode::SUCCESS } else { ExitCode::from(1) })
@@ -253,10 +283,10 @@ fn real_main() -> Result<ExitCode> {
                     ))
                 });
                 match res {
-                    Ok(what) => println!("ok   {}  {what}", f.display()),
+                    Ok(what) => outln!("ok   {}  {what}", f.display()),
                     Err(e) => {
                         bad = true;
-                        println!("FAIL {}  {e:#}", f.display());
+                        outln!("FAIL {}  {e:#}", f.display());
                     }
                 }
             }
@@ -268,11 +298,11 @@ fn real_main() -> Result<ExitCode> {
                 let l = Ledger::new(&dir);
                 let assets = l.assets()?;
                 if assets.is_empty() {
-                    println!("FAIL {}: no asset ledgers found", dir.display());
+                    outln!("FAIL {}: no asset ledgers found", dir.display());
                     bad = true;
                 }
                 for name in l.unexpected_entries()? {
-                    println!("FAIL {}: unexpected entry {name:?} (not a plain asset directory)", dir.display());
+                    outln!("FAIL {}: unexpected entry {name:?} (not a plain asset directory)", dir.display());
                     bad = true;
                 }
                 // With anchors, an asset that has anchors but no ledger at all
@@ -301,7 +331,7 @@ fn real_main() -> Result<ExitCode> {
                         Ok((entries, anchored, rekor))
                     });
                     match checked {
-                        Ok((entries, anchored, rekor)) => println!(
+                        Ok((entries, anchored, rekor)) => outln!(
                             "ok   {a}: {} run(s), head {}{}{}",
                             entries.len(),
                             entries.last().map(|e| e.digest.as_str()).unwrap_or("-"),
@@ -336,7 +366,7 @@ fn real_main() -> Result<ExitCode> {
                         ),
                         Err(e) => {
                             bad = true;
-                            println!("FAIL {a}: {e:#}");
+                            outln!("FAIL {a}: {e:#}");
                         }
                     }
                 }
@@ -370,7 +400,7 @@ fn real_main() -> Result<ExitCode> {
             let md = report::markdown(&policy, &ledgers, now - chrono::Duration::from_std(since)?, now);
             match out {
                 Some(p) => std::fs::write(&p, md).with_context(|| format!("writing {}", p.display()))?,
-                None => print!("{md}"),
+                None => out!("{md}"),
             }
             // Same contract as `status`: exit 1 when any asset is not compliant
             // or its evidence does not verify, so CI can gate on the report.
@@ -402,9 +432,9 @@ fn real_main() -> Result<ExitCode> {
                 eprintln!("signed clean-point report written to {}", path.display());
             }
             if json {
-                println!("{}", serde_json::to_string_pretty(&r)?);
+                outln!("{}", serde_json::to_string_pretty(&r)?);
             } else {
-                print!("{}", cleanpoint::render_text(&r));
+                out!("{}", cleanpoint::render_text(&r));
             }
             Ok(if r.suspicious() { ExitCode::from(1) } else { ExitCode::SUCCESS })
         }
@@ -438,7 +468,7 @@ fn cmd_run(config: &Path, only: &[String], json: bool, pinned: Option<&str>) -> 
             Ok(o) => o,
             Err(e) => {
                 all_pass = false;
-                println!("FAIL {} (no evidence written): {e:#}", asset.name);
+                outln!("FAIL {} (no evidence written): {e:#}", asset.name);
                 continue;
             }
         };
@@ -460,10 +490,10 @@ fn cmd_run(config: &Path, only: &[String], json: bool, pinned: Option<&str>) -> 
         }
 
         if json {
-            println!("{}", serde_json::to_string_pretty(&out.statement)?);
+            outln!("{}", serde_json::to_string_pretty(&out.statement)?);
         } else {
             let verdict = if p.verdict == Verdict::Pass { "PASS" } else { "FAIL" };
-            println!(
+            outln!(
                 "{verdict} {} (seq {}, {} drill(s)) -> {}",
                 asset.name,
                 p.chain.sequence,
@@ -471,7 +501,7 @@ fn cmd_run(config: &Path, only: &[String], json: bool, pinned: Option<&str>) -> 
                 out.path.display()
             );
             for d in &p.drills {
-                println!(
+                outln!(
                     "  {:?} {} restored {} files / {} bytes in {} ms ({:?}), total {} ms",
                     d.pick,
                     &d.snapshot.id[..12],
@@ -482,20 +512,20 @@ fn cmd_run(config: &Path, only: &[String], json: bool, pinned: Option<&str>) -> 
                     d.total_ms
                 );
                 for c in &d.checks {
-                    println!("    [{}] {}: {}", if c.passed { "ok" } else { "FAIL" }, c.kind, c.detail);
+                    outln!("    [{}] {}: {}", if c.passed { "ok" } else { "FAIL" }, c.kind, c.detail);
                 }
             }
             for f in &p.failures {
-                println!("  ! {f}");
+                outln!("  ! {f}");
             }
         }
         // Without its anchor, deleting this run later would go unnoticed:
         // that is an operational failure even when the drill passed.
         match &out.anchor {
-            Some(Ok(to)) => println!("  anchored seq {} -> {to}", p.chain.sequence),
+            Some(Ok(to)) => outln!("  anchored seq {} -> {to}", p.chain.sequence),
             Some(Err(e)) => {
                 all_pass = false;
-                println!("FAIL {} anchor not published: {e}", asset.name);
+                outln!("FAIL {} anchor not published: {e}", asset.name);
             }
             None => {}
         }

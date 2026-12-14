@@ -396,3 +396,49 @@ fn anchors_catch_deleted_runs() {
         .code(1)
         .stdout(contains("FAIL files"));
 }
+
+/// A reader that goes away (`backdrill run | head -0`) must not crash the
+/// run or cut it short: the ledger entry and its anchor are still written.
+#[test]
+fn closed_stdout_does_not_cut_a_run_short() {
+    if !have_restic() {
+        eprintln!("skipping: restic not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("README.txt"), "hello from the source system\n".repeat(50)).unwrap();
+    for i in 0..10 {
+        std::fs::write(data.join(format!("doc{i}.txt")), format!("ledger line {i}\n").repeat(200)).unwrap();
+    }
+    restic(&repo, &["init"]);
+    bd().arg("canary").arg(data.join(".canary")).assert().success();
+    restic(&repo, &["backup", data.to_str().unwrap()]);
+    bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
+    let cfg = write_policy(tmp.path(), &repo, &data);
+    let anchors = tmp.path().join("anchors");
+    let policy = std::fs::read_to_string(&cfg).unwrap().replacen(
+        "[[asset]]",
+        &format!("[evidence.anchor]\ndir = \"{}\"\n\n[[asset]]", anchors.display()),
+        1,
+    );
+    std::fs::write(&cfg, policy).unwrap();
+
+    let bin = assert_cmd::cargo::cargo_bin("backdrill");
+    for args in ["run", "status", "report"] {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(format!("\"$0\" {args} -c \"$1\" | head -c 0"))
+            .arg(&bin)
+            .arg(&cfg)
+            .env("E2E_RESTIC_PASSWORD", PW)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("panicked"), "{args}: {stderr}");
+        assert!(!stderr.contains("Broken pipe"), "{args}: {stderr}");
+    }
+    assert_eq!(ledger_entries(&tmp.path().join("evidence/files")).len(), 1);
+    assert!(anchors.join("files/00000001.json").exists(), "anchor published despite the closed pipe");
+}
