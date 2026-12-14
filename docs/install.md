@@ -420,6 +420,54 @@ signed and chained like any other, with the pick recorded as `pinned`, but
 it does not count towards compliance either way: drilling an old snapshot
 says nothing about today's backups.
 
+The audit report (`backdrill report`) lists both under **Incidents and
+clean points**: each recorded analysis that found an onset, its clean point,
+and whether that clean point was drilled and passed.
+
+### Watching on a schedule
+
+Run the analysis after each backup so an attack is noticed while the clean
+point is still within retention. Tell backdrill how to raise the alarm in the
+policy:
+
+```toml
+[cleanpoint]
+# Run with sh -c when a suspicious change is found, once per onset.
+alert_command = "/usr/local/bin/notify-oncall"
+alert_timeout = "60s"
+```
+
+The command gets `BACKDRILL_ASSET`, `BACKDRILL_ONSET`,
+`BACKDRILL_ONSET_TIME`, `BACKDRILL_CLEAN_POINT`,
+`BACKDRILL_CLEAN_POINT_TIME` (unset if no clean point is in range),
+`BACKDRILL_REPORT_FILE` (the text report, deleted afterwards) and
+`BACKDRILL_RECORD` (the signed record, with `--record`). It does not run
+again for the same onset unless it failed; once an analysis is clean again,
+the next onset alerts afresh.
+
+```bash
+sudo systemctl enable --now backdrill-cleanpoint.timer
+```
+
+The timer runs `backdrill cleanpoint --record suspicious` every 6 hours for
+every asset. `--record suspicious` keeps a signed report under
+`<evidence.dir>/<asset>/cleanpoint/` whenever something is found
+(`--record` alone keeps every analysis), which `report` picks up. The unit
+also fails (exit 1) so `OnFailure=` works, and with `metrics_dir` set it
+writes `backdrill-cleanpoint-<asset>.prom`:
+
+```yaml
+      - alert: BackdrillSuspiciousChange
+        expr: backdrill_cleanpoint_suspicious == 1
+      - alert: BackdrillCleanpointFailing
+        expr: backdrill_cleanpoint_success == 0
+```
+
+Other gauges: `backdrill_cleanpoint_last_run_timestamp_seconds`,
+`backdrill_cleanpoint_snapshots_examined`,
+`backdrill_cleanpoint_onset_timestamp_seconds`,
+`backdrill_cleanpoint_clean_point_timestamp_seconds`.
+
 ## Kubernetes
 
 Manifests are in [`deploy/kubernetes/`](../deploy/kubernetes): namespace,

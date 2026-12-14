@@ -48,6 +48,12 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum RecordWhen {
+    Always,
+    Suspicious,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Print an annotated example policy.
@@ -140,12 +146,15 @@ enum Cmd {
     },
     /// Find the newest snapshot taken before a ransomware-like change (the
     /// clean point). Compares consecutive snapshots' file listings and samples
-    /// changed files' content. Exit 1 if anything looks suspicious.
+    /// changed files' content. Exit 1 if anything looks suspicious or an
+    /// analysis failed. Run it on a schedule with --record and an
+    /// alert_command to hear about an attack early.
     Cleanpoint {
         #[arg(short, long, default_value = "backdrill.toml")]
         config: PathBuf,
-        #[arg(long)]
-        asset: String,
+        /// Only these assets (repeatable). Default: all.
+        #[arg(long = "asset")]
+        assets: Vec<String>,
         /// Examine at most this many of the newest snapshots
         /// [default: the asset's cleanpoint.limit, else 30].
         #[arg(long)]
@@ -161,12 +170,17 @@ enum Cmd {
         /// Timeout for each sample restore.
         #[arg(long, default_value = "1h", value_parser = humantime::parse_duration)]
         timeout: Duration,
+        /// JSON output: one report object for a single --asset, else an array.
         #[arg(long)]
         json: bool,
-        /// Also sign the report with the policy's signing key and write the
-        /// DSSE envelope to this new file (check it with `backdrill verify`).
+        /// Sign the report and write the DSSE envelope to this new file
+        /// (check it with `backdrill verify`). Needs exactly one --asset.
         #[arg(long, value_name = "FILE")]
         sign: Option<PathBuf>,
+        /// Sign the report and keep it with the evidence, where `report`
+        /// includes it: `always`, or only when `suspicious`.
+        #[arg(long, value_name = "WHEN", num_args = 0..=1, default_missing_value = "always")]
+        record: Option<RecordWhen>,
     },
     /// Write a canary file (RFC 3339 timestamp). Run right before each backup.
     Canary { path: PathBuf },
@@ -393,7 +407,20 @@ fn real_main() -> Result<ExitCode> {
                         )?;
                         Ok(e)
                     });
-                    report::AssetLedger { asset: a.name.clone(), entries, anchored: checked.dir, rekor: checked.rekor }
+                    let cleanpoints = backdrill::cleanpoint::load_records(&policy.evidence.dir, &a.name, &keys)
+                        .unwrap_or_else(|e| {
+                            vec![backdrill::cleanpoint::Record {
+                                path: policy.evidence.dir.join(&a.name).join(backdrill::cleanpoint::RECORD_DIR),
+                                statement: Err(format!("reading clean-point records: {e:#}")),
+                            }]
+                        });
+                    report::AssetLedger {
+                        asset: a.name.clone(),
+                        entries,
+                        anchored: checked.dir,
+                        rekor: checked.rekor,
+                        cleanpoints,
+                    }
                 })
                 .collect();
             let now = chrono::Utc::now();
@@ -407,36 +434,9 @@ fn real_main() -> Result<ExitCode> {
             let ok = status::evaluate(&policy, &keys, now).iter().all(|s| s.compliant);
             Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
-        Cmd::Cleanpoint { config, asset, limit, samples, threshold_bits, timeout, json, sign } => {
-            use backdrill::cleanpoint;
-            let policy = Policy::load(&config)?;
-            let a = policy.asset(&asset).with_context(|| format!("unknown asset {asset:?}"))?;
-            let scratch = policy.evidence.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
-            std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
-            let cp = &a.cleanpoint;
-            let opts = cleanpoint::Options {
-                limit: limit.unwrap_or(cp.limit),
-                samples: samples.unwrap_or(cp.samples),
-                threshold_bits: threshold_bits.unwrap_or(cp.threshold_bits),
-                timeout,
-                scratch,
-                ignore: cp.ignore.clone(),
-            };
-            cleanpoint::check_options(&opts)?;
-            let backend = backdrill::backend::from_source(&a.source);
-            // Load the key first: a missing key must not cost a long analysis.
-            let sk = sign.as_ref().map(|_| attest::load_signing_key(&policy.evidence.signing_key)).transpose()?;
-            let r = cleanpoint::run(&a.name, backend.as_ref(), &opts)?;
-            if let (Some(path), Some(sk)) = (&sign, &sk) {
-                cleanpoint::write_signed(path, &cleanpoint::statement(&r, backend.as_ref(), &opts), sk)?;
-                eprintln!("signed clean-point report written to {}", path.display());
-            }
-            if json {
-                outln!("{}", serde_json::to_string_pretty(&r)?);
-            } else {
-                out!("{}", cleanpoint::render_text(&r));
-            }
-            Ok(if r.suspicious() { ExitCode::from(1) } else { ExitCode::SUCCESS })
+        Cmd::Cleanpoint { config, assets, limit, samples, threshold_bits, timeout, json, sign, record } => {
+            let args = CleanpointArgs { limit, samples, threshold_bits, timeout, json, sign, record };
+            cmd_cleanpoint(&config, &assets, &args)
         }
         Cmd::Canary { path } => {
             let tmp = path.with_extension("backdrill-tmp");
@@ -531,6 +531,104 @@ fn cmd_run(config: &Path, only: &[String], json: bool, pinned: Option<&str>) -> 
         }
     }
     Ok(if all_pass { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+struct CleanpointArgs {
+    limit: Option<usize>,
+    samples: Option<usize>,
+    threshold_bits: Option<f64>,
+    timeout: Duration,
+    json: bool,
+    sign: Option<PathBuf>,
+    record: Option<RecordWhen>,
+}
+
+fn cmd_cleanpoint(config: &Path, only: &[String], a: &CleanpointArgs) -> Result<ExitCode> {
+    use backdrill::cleanpoint;
+    let policy = Policy::load(config)?;
+    for name in only {
+        if policy.asset(name).is_none() {
+            bail!("unknown asset {name:?}");
+        }
+    }
+    if a.sign.is_some() && only.len() != 1 {
+        bail!("--sign needs exactly one --asset");
+    }
+    if let Some(p) = a.sign.as_ref().filter(|p| p.exists()) {
+        bail!("{} already exists; --sign never overwrites", p.display());
+    }
+    let scratch = policy.evidence.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
+    // Load the key first: a missing key must not cost a long analysis.
+    let signing = a.sign.is_some() || a.record.is_some();
+    let sk = signing.then(|| attest::load_signing_key(&policy.evidence.signing_key)).transpose()?;
+
+    let mut ok = true;
+    let mut reports = Vec::new();
+    for asset in policy.assets.iter().filter(|x| only.is_empty() || only.contains(&x.name)) {
+        let cp = &asset.cleanpoint;
+        let opts = cleanpoint::Options {
+            limit: a.limit.unwrap_or(cp.limit),
+            samples: a.samples.unwrap_or(cp.samples),
+            threshold_bits: a.threshold_bits.unwrap_or(cp.threshold_bits),
+            timeout: a.timeout,
+            scratch: scratch.clone(),
+            ignore: cp.ignore.clone(),
+        };
+        cleanpoint::check_options(&opts)?;
+        let backend = backdrill::backend::from_source(&asset.source);
+        // One asset's failure must not stop the others.
+        let result = cleanpoint::run(&asset.name, backend.as_ref(), &opts).and_then(|r| {
+            let st = || cleanpoint::statement(&r, backend.as_ref(), &opts);
+            if let (Some(path), Some(sk)) = (&a.sign, &sk) {
+                cleanpoint::write_signed(path, &st(), sk)?;
+                eprintln!("signed clean-point report written to {}", path.display());
+            }
+            let keep = match a.record {
+                Some(RecordWhen::Always) => true,
+                Some(RecordWhen::Suspicious) => r.suspicious(),
+                None => false,
+            };
+            let recorded = match (&sk, keep) {
+                (Some(sk), true) => Some(cleanpoint::record(&policy.evidence.dir, &st(), sk)?),
+                _ => None,
+            };
+            if let Some(p) = &recorded {
+                eprintln!("clean-point report recorded: {}", p.display());
+            }
+            if cleanpoint::alert(&policy.cleanpoint, &policy.evidence.dir, &r, recorded.as_deref(), &scratch)? {
+                eprintln!("alert sent for {} (onset {})", r.asset, r.onset.as_ref().map_or("-", |o| &o.id[..12]));
+            }
+            Ok(r)
+        });
+        if let Some(dir) = &policy.evidence.metrics_dir {
+            let body = cleanpoint::metrics(&asset.name, result.as_ref().ok(), chrono::Utc::now());
+            if let Err(e) = metrics::write_file(dir, &cleanpoint::metrics_file_name(&asset.name), &body) {
+                eprintln!("backdrill: warning: writing clean-point metrics for {}: {e:#}", asset.name);
+            }
+        }
+        match result {
+            Ok(r) => {
+                ok &= !r.suspicious();
+                if !a.json {
+                    out!("{}", cleanpoint::render_text(&r));
+                }
+                reports.push(r);
+            }
+            Err(e) => {
+                ok = false;
+                outln!("FAIL {} clean-point check: {e:#}", asset.name);
+            }
+        }
+    }
+    if a.json {
+        if only.len() == 1 && reports.len() == 1 {
+            outln!("{}", serde_json::to_string_pretty(&reports[0])?);
+        } else {
+            outln!("{}", serde_json::to_string_pretty(&reports)?);
+        }
+    }
+    Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
 fn load_keys(paths: &[PathBuf]) -> Result<Vec<VerifyingKey>> {

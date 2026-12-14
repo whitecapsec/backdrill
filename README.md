@@ -111,7 +111,11 @@ before restoring from it:
 backdrill run -c /etc/backdrill/backdrill.toml --asset orders --snapshot f4b9938b
 ```
 
-See [the install guide](docs/install.md#8-incident-response-finding-a-clean-point).
+Run it on a schedule (`cleanpoint --record suspicious`, systemd timer
+included) to be alerted through `[cleanpoint] alert_command` and metrics when
+a backup captures an attack, and `report` lists each incident with its clean
+point and whether that clean point was drilled. See
+[the install guide](docs/install.md#8-incident-response-finding-a-clean-point).
 
 Exit codes: `0` all good; `1` a drill failed, an asset is not compliant,
 evidence does not verify, or `cleanpoint` found a suspicious change (`run`,

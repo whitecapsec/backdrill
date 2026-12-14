@@ -39,8 +39,25 @@ pub mod hduration {
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub evidence: EvidenceConfig,
+    /// Settings for scheduled `backdrill cleanpoint` checks.
+    #[serde(default)]
+    pub cleanpoint: CleanpointGlobal,
     #[serde(rename = "asset", default)]
     pub assets: Vec<Asset>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanpointGlobal {
+    /// Shell command run when `cleanpoint` finds a new onset (once per
+    /// onset, not every run). Gets `BACKDRILL_ASSET`, `BACKDRILL_ONSET`,
+    /// `BACKDRILL_ONSET_TIME`, `BACKDRILL_CLEAN_POINT`,
+    /// `BACKDRILL_CLEAN_POINT_TIME`, `BACKDRILL_REPORT_FILE` (the text report)
+    /// and, when recorded, `BACKDRILL_RECORD`.
+    #[serde(default)]
+    pub alert_command: Option<String>,
+    #[serde(with = "hduration::option", default)]
+    pub alert_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

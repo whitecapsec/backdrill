@@ -727,6 +727,76 @@ pub fn write_signed(path: &Path, st: &CleanPointStatement, sk: &ed25519_dalek::S
     Ok(())
 }
 
+/// Signed clean-point reports kept with the evidence live in
+/// `<evidence>/<asset>/cleanpoint/`. Ledger verification ignores that
+/// subdirectory; `report` reads it.
+pub const RECORD_DIR: &str = "cleanpoint";
+
+/// A clean-point report found with the evidence: verified, or why not.
+#[derive(Debug, Clone)]
+pub struct Record {
+    pub path: PathBuf,
+    pub statement: std::result::Result<CleanPointStatement, String>,
+}
+
+fn record_dir(evidence: &Path, asset: &str) -> Result<PathBuf> {
+    ensure_safe(asset)?;
+    Ok(evidence.join(asset).join(RECORD_DIR))
+}
+
+fn ensure_safe(asset: &str) -> Result<()> {
+    if !crate::policy::is_safe_name(asset) {
+        bail!("unsafe asset name {asset:?}");
+    }
+    Ok(())
+}
+
+/// Sign `st` and keep it with the asset's evidence; returns the new file.
+pub fn record(evidence: &Path, st: &CleanPointStatement, sk: &ed25519_dalek::SigningKey) -> Result<PathBuf> {
+    use rand::RngCore;
+    let dir = record_dir(evidence, &st.predicate.asset)?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let name = format!(
+        "{}-{:08x}.dsse.json",
+        st.predicate.generated_at.format("%Y%m%dT%H%M%SZ"),
+        rand::rngs::OsRng.next_u32()
+    );
+    let path = dir.join(name);
+    write_signed(&path, st, sk)?;
+    Ok(path)
+}
+
+/// Every clean-point report kept for `asset`, oldest first, each verified
+/// against `keys`. A file that fails is returned with the reason, never
+/// dropped: a forged or damaged record must show up in the report.
+pub fn load_records(evidence: &Path, asset: &str, keys: &[ed25519_dalek::VerifyingKey]) -> Result<Vec<Record>> {
+    let dir = record_dir(evidence, asset)?;
+    if !dir.exists() {
+        return Ok(vec![]);
+    }
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.to_string_lossy().ends_with(".dsse.json"))
+        .collect();
+    paths.sort();
+    Ok(paths
+        .into_iter()
+        .map(|path| {
+            let statement = crate::evidence::read_envelope(&path)
+                .and_then(|env| attest::verify(&env, keys))
+                .and_then(|payload| parse_statement(&payload))
+                .and_then(|st| {
+                    if st.predicate.asset != asset {
+                        bail!("report is for asset {:?}, filed under {asset:?}", st.predicate.asset);
+                    }
+                    Ok(st)
+                })
+                .map_err(|e| format!("{e:#}"));
+            Record { path, statement }
+        })
+        .collect())
+}
+
 /// Check a decoded, signature-verified payload is a clean-point statement.
 pub fn parse_statement(payload: &[u8]) -> Result<CleanPointStatement> {
     let st: CleanPointStatement = serde_json::from_slice(payload).context("parsing clean-point statement")?;
@@ -743,6 +813,82 @@ pub fn parse_statement(payload: &[u8]) -> Result<CleanPointStatement> {
         bail!("predicate asset {:?} differs from its report's", st.predicate.asset);
     }
     Ok(st)
+}
+
+/// Prometheus textfile metrics for one asset's clean-point check. `r` is
+/// `None` when the analysis failed. File name: `backdrill-cleanpoint-<asset>.prom`
+/// (the hyphen keeps it apart from a run's `backdrill_<asset>.prom`).
+pub fn metrics(asset: &str, r: Option<&Report>, now: DateTime<Utc>) -> String {
+    use std::fmt::Write;
+    let l = format!("asset=\"{}\"", crate::metrics::escape(asset));
+    let mut s = String::new();
+    let mut g = |name: &str, help: &str, v: String| {
+        let _ = writeln!(s, "# HELP backdrill_cleanpoint_{name} {help}");
+        let _ = writeln!(s, "# TYPE backdrill_cleanpoint_{name} gauge");
+        let _ = writeln!(s, "backdrill_cleanpoint_{name}{{{l}}} {v}");
+    };
+    g("last_run_timestamp_seconds", "When the clean-point check last ran.", now.timestamp().to_string());
+    g("success", "1 if the clean-point analysis ran, 0 if it failed.", u8::from(r.is_some()).to_string());
+    if let Some(r) = r {
+        g("suspicious", "1 if a ransomware-like change was found.", u8::from(r.suspicious()).to_string());
+        g("snapshots_examined", "Snapshots compared.", r.examined.to_string());
+        if let Some(o) = &r.onset {
+            g("onset_timestamp_seconds", "Time of the earliest suspicious snapshot.", o.time.timestamp().to_string());
+        }
+        if let Some(c) = &r.clean_point {
+            g("clean_point_timestamp_seconds", "Time of the clean-point snapshot.", c.time.timestamp().to_string());
+        }
+    }
+    s
+}
+
+pub fn metrics_file_name(asset: &str) -> String {
+    format!("backdrill-cleanpoint-{asset}.prom")
+}
+
+const ALERT_STATE: &str = ".alerted-onset";
+
+/// Run the alert command for a new onset. Returns `Ok(false)` when this
+/// onset was already alerted. Clears the state when nothing is suspicious,
+/// so a later attack alerts again.
+pub fn alert(
+    cfg: &crate::policy::CleanpointGlobal,
+    evidence: &Path,
+    r: &Report,
+    record: Option<&Path>,
+    scratch: &Path,
+) -> Result<bool> {
+    let state = record_dir(evidence, &r.asset)?.join(ALERT_STATE);
+    let Some(onset) = &r.onset else {
+        let _ = std::fs::remove_file(&state);
+        return Ok(false);
+    };
+    let Some(cmd) = &cfg.alert_command else { return Ok(false) };
+    if std::fs::read_to_string(&state).is_ok_and(|s| s.trim() == onset.id) {
+        return Ok(false);
+    }
+    let dir = crate::drill::private_tempdir(scratch)?;
+    let report_file = dir.path().join("cleanpoint.txt");
+    std::fs::write(&report_file, render_text(r))?;
+    let mut c = std::process::Command::new("sh");
+    c.arg("-c")
+        .arg(cmd)
+        .env("BACKDRILL_ASSET", &r.asset)
+        .env("BACKDRILL_ONSET", &onset.id)
+        .env("BACKDRILL_ONSET_TIME", onset.time.to_rfc3339())
+        .env("BACKDRILL_REPORT_FILE", &report_file);
+    if let Some(cp) = &r.clean_point {
+        c.env("BACKDRILL_CLEAN_POINT", &cp.id).env("BACKDRILL_CLEAN_POINT_TIME", cp.time.to_rfc3339());
+    }
+    if let Some(p) = record {
+        c.env("BACKDRILL_RECORD", p);
+    }
+    let res = crate::exec::run_ok(&mut c, Some(cfg.alert_timeout.unwrap_or(Duration::from_secs(60))));
+    crate::drill::cleanup(dir);
+    res.context("alert command failed")?;
+    std::fs::create_dir_all(state.parent().expect("record dir"))?;
+    std::fs::write(&state, format!("{}\n", onset.id))?;
+    Ok(true)
 }
 
 /// Fail early on options that cannot work.

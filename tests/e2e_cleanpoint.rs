@@ -202,6 +202,63 @@ fn sign_verify_and_drill(cfg: &Path, report: &serde_json::Value) {
         .stdout(contains(&clean[..12]));
     bd().args(["status", "-c"]).arg(cfg).assert().code(1).stdout(contains("no passing drill on record"));
     bd().args(["run", "--snapshot", "deadbeef", "-c"]).arg(cfg).assert().code(2);
+    record_alert_and_report(cfg, clean);
+}
+
+/// Scheduled use: `--record suspicious` keeps signed reports with the
+/// evidence, the alert command fires once per onset, metrics are written,
+/// and `report` shows the incident with the clean point's drill.
+fn record_alert_and_report(cfg: &Path, clean: &str) {
+    use predicates::str::contains;
+    let dir = cfg.parent().unwrap();
+    let alerts = dir.join("alerts.log");
+    let policy = std::fs::read_to_string(cfg).unwrap().replacen(
+        "[[asset]]",
+        &format!(
+            "metrics_dir = \"{}\"\n\n[cleanpoint]\nalert_command = 'echo \"$BACKDRILL_ASSET $BACKDRILL_ONSET              $BACKDRILL_CLEAN_POINT $(wc -l < \"$BACKDRILL_REPORT_FILE\") $BACKDRILL_RECORD\" >> {}'\n\n[[asset]]",
+            dir.join("metrics").display(),
+            alerts.display()
+        ),
+        1,
+    );
+    // metrics_dir belongs to [evidence]: put it before the new table.
+    let policy = policy.replacen("\n\n[cleanpoint]", "\n[cleanpoint]", 1);
+    std::fs::write(cfg, &policy).unwrap();
+    for _ in 0..2 {
+        bd().args(["cleanpoint", "--samples", "3", "--record", "suspicious", "-c"]).arg(cfg).assert().code(1);
+    }
+    let log = std::fs::read_to_string(&alerts).unwrap();
+    assert_eq!(log.lines().count(), 1, "one alert per onset, not per run: {log}");
+    let fields: Vec<&str> = log.split_whitespace().collect();
+    assert_eq!((fields[0], fields[2]), ("files", clean), "{log}");
+    assert!(fields[3].parse::<u32>().unwrap() > 5, "report file passed: {log}");
+    assert!(fields[4].contains("/files/cleanpoint/"), "record path passed: {log}");
+    let records = std::fs::read_dir(dir.join("evidence/files/cleanpoint"))
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".dsse.json"))
+        .count();
+    assert_eq!(records, 2);
+    let prom = std::fs::read_to_string(dir.join("metrics/backdrill-cleanpoint-files.prom")).unwrap();
+    assert!(prom.contains("backdrill_cleanpoint_suspicious{asset=\"files\"} 1"), "{prom}");
+    assert!(prom.contains("backdrill_cleanpoint_success{asset=\"files\"} 1"), "{prom}");
+
+    bd().args(["report", "-c"])
+        .arg(cfg)
+        .assert()
+        .code(1)
+        .stdout(contains("## Incidents and clean points"))
+        .stdout(contains(format!("`{}` (", &clean[..8])))
+        .stdout(contains("PASS (run #1"));
+    // A forged record is reported, not hidden.
+    std::fs::write(dir.join("evidence/files/cleanpoint/zz-forged.dsse.json"), "{}").unwrap();
+    bd().args(["report", "-c"]).arg(cfg).assert().stdout(contains("FAILED verification"));
+    // The ledger itself is unaffected by the records next to it.
+    bd().args(["verify", "--pubkey"])
+        .arg(dir.join("runner.pub"))
+        .arg("--ledger")
+        .arg(dir.join("evidence"))
+        .assert()
+        .success();
 }
 
 fn restic_scenario(attack: Attack) {

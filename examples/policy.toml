@@ -31,6 +31,13 @@ command = "aws s3 cp \"$BACKDRILL_ANCHOR_FILE\" \"s3://acme-backdrill-anchors/$B
 # url = "https://timestamp.sigstore.dev/api/v1/timestamp"
 # cert_chain = "/etc/backdrill/tsa-chain.pem"   # pinned, leaf first
 
+# Scheduled clean-point watch (backdrill-cleanpoint.timer): who to tell when a
+# backup looks like it captured ransomware. Runs once per onset with
+# BACKDRILL_ASSET, BACKDRILL_ONSET, BACKDRILL_CLEAN_POINT, BACKDRILL_REPORT_FILE.
+# [cleanpoint]
+# alert_command = "/usr/local/bin/notify-oncall"
+# alert_timeout = "60s"
+
 [[asset]]
 name = "orders-db"
 owner = "payments-sre"
