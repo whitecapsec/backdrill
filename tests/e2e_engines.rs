@@ -72,6 +72,9 @@ max_lag = "10m"
 type = "exists"
 path = "{readme}"
 [[asset.check]]
+type = "manifest"
+path = "{manifest}"
+[[asset.check]]
 type = "size"
 min_files = 5
 [[asset.check]]
@@ -85,6 +88,7 @@ run = "grep -q hello \"$BACKDRILL_RESTORE_DIR{readme}\""
         anchors = dir.join("anchors").display(),
         canary = data.join(".canary").display(),
         readme = data.join("README.txt").display(),
+        manifest = data.join(".backdrill-manifest").display(),
     );
     let p = dir.join("backdrill.toml");
     std::fs::write(&p, policy).unwrap();
@@ -198,6 +202,7 @@ fn borg_lifecycle_and_read_only_probe() {
     run_ok(&mut c);
     for i in 1..=3 {
         bd().arg("canary").arg(data.join(".canary")).assert().success();
+        bd().arg("manifest").arg(&data).assert().success().stdout(contains(" files, "));
         let name = format!("files-{i}");
         let target = format!("{}::{name}", repo.display());
         borg(&["create", &target, data.to_str().unwrap()]);
@@ -328,6 +333,7 @@ fn kopia_lifecycle_with_readonly_connection() {
     run_ok(&mut c);
     for _ in 0..3 {
         bd().arg("canary").arg(data.join(".canary")).assert().success();
+        bd().arg("manifest").arg(&data).assert().success().stdout(contains(" files, "));
         let mut c = Command::new("kopia");
         kopia_env(&mut c, dir);
         c.args(["snapshot", "create"]).arg(&data);

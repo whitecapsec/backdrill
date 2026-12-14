@@ -184,6 +184,10 @@ enum Cmd {
     },
     /// Write a canary file (RFC 3339 timestamp). Run right before each backup.
     Canary { path: PathBuf },
+    /// Record a SHA-256 digest of every file under DIR in DIR/.backdrill-manifest.
+    /// Run right before each backup; the `manifest` check verifies restores
+    /// against it.
+    Manifest { dir: PathBuf },
 }
 
 fn main() -> ExitCode {
@@ -437,6 +441,14 @@ fn real_main() -> Result<ExitCode> {
         Cmd::Cleanpoint { config, assets, limit, samples, threshold_bits, timeout, json, sign, record } => {
             let args = CleanpointArgs { limit, samples, threshold_bits, timeout, json, sign, record };
             cmd_cleanpoint(&config, &assets, &args)
+        }
+        Cmd::Manifest { dir } => {
+            let w = backdrill::checks::manifest::write(&dir)?;
+            outln!("{}: {} files, {} bytes, sha256 {}", w.path.display(), w.files, w.bytes, w.sha256);
+            if w.skipped > 0 {
+                eprintln!("backdrill: warning: {} file(s) with non-UTF-8 names were not recorded", w.skipped);
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Canary { path } => {
             let tmp = path.with_extension("backdrill-tmp");

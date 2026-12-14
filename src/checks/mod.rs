@@ -16,6 +16,7 @@ use crate::exec;
 use crate::policy::{snapshot_rel, Check};
 
 pub mod entropy;
+pub mod manifest;
 pub mod postgres;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -111,6 +112,7 @@ fn eval(check: &Check, ctx: &Ctx) -> Result<String> {
             Ok(format!("{files} files, {bytes} bytes"))
         }
         Check::Canary { path, max_lag } => canary(ctx, path, *max_lag),
+        Check::Manifest { path, max_missing } => manifest::check(ctx, path, *max_missing),
         Check::Entropy { max_ratio, threshold_bits, sample_files } => {
             let r = entropy::scan(ctx.restore_root, *threshold_bits, *sample_files)?;
             let detail = format!(

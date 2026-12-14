@@ -19,6 +19,7 @@ Why this exists, with sources: [docs/market-research.md](docs/market-research.md
    | Check | Catches |
    | --- | --- |
    | `canary` | Backup ran but captured stale data (dump step silently failed) |
+   | `manifest` | Any file whose restored bytes differ from what was on disk at backup time (per-file SHA-256 from `backdrill manifest`) |
    | `exists`, `sha256`, `size` | Missing files, corruption, truncated backups |
    | `entropy` | Ransomware-encrypted files that were faithfully backed up |
    | `postgres` | Dump that does not load; SQL assertions on row counts etc. (throwaway cluster, no TCP listener) |
@@ -57,10 +58,14 @@ backdrill init > /etc/backdrill/backdrill.toml   # then edit
 backdrill validate -c /etc/backdrill/backdrill.toml
 ```
 
-In the backup job, write a canary right before the backup:
+In the backup job, write a canary before the dump and a content manifest
+right before the backup:
 
 ```bash
-backdrill canary /var/backups/orders/.canary && pg_dump -Fc orders > /var/backups/orders/orders.dump && restic backup /var/backups/orders
+backdrill canary /var/backups/orders/.canary \
+  && pg_dump -Fc orders > /var/backups/orders/orders.dump \
+  && backdrill manifest /var/backups/orders \
+  && restic backup /var/backups/orders
 ```
 
 Then schedule the drill (cron, systemd timer, Kubernetes CronJob) and alert on

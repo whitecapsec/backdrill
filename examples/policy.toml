@@ -81,6 +81,14 @@ type = "canary"
 path = "/var/backups/orders/.canary"
 max_lag = "2h"
 
+# The backup job runs `backdrill manifest /var/backups/orders` right before
+# the backup. Every listed file must restore with the same SHA-256; a file
+# whose bytes changed while size and mtime did not is reported as corrupted.
+[[asset.check]]
+type = "manifest"
+path = "/var/backups/orders/.backdrill-manifest"
+# max_missing = 0
+
 [[asset.check]]
 type = "size"
 min_files = 2

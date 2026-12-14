@@ -355,6 +355,16 @@ pub enum Check {
         #[serde(with = "hduration")]
         max_lag: Duration,
     },
+    /// Every file listed in a manifest written by `backdrill manifest DIR`
+    /// before the backup must restore with the same SHA-256 digest.
+    Manifest {
+        /// Snapshot path of the manifest (`DIR/.backdrill-manifest`).
+        path: String,
+        /// Listed files that may be absent from the restore (deleted between
+        /// the manifest and the backup). Default 0.
+        #[serde(default)]
+        max_missing: u64,
+    },
     /// Ransomware heuristic: share of restored files that look encrypted.
     Entropy {
         #[serde(default = "default_entropy_ratio")]
@@ -419,6 +429,7 @@ impl Check {
             Check::Sha256 { .. } => "sha256",
             Check::Size { .. } => "size",
             Check::Canary { .. } => "canary",
+            Check::Manifest { .. } => "manifest",
             Check::Entropy { .. } => "entropy",
             Check::Command { .. } => "command",
             Check::Postgres(_) => "postgres",
@@ -494,7 +505,10 @@ impl Policy {
             }
             for c in &a.checks {
                 let paths: Vec<&str> = match c {
-                    Check::Exists { path } | Check::Sha256 { path, .. } | Check::Canary { path, .. } => vec![path],
+                    Check::Exists { path }
+                    | Check::Sha256 { path, .. }
+                    | Check::Canary { path, .. }
+                    | Check::Manifest { path, .. } => vec![path],
                     Check::Postgres(p) => vec![&p.dump],
                     _ => vec![],
                 };

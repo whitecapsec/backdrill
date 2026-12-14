@@ -105,6 +105,45 @@ sudo install -m 0600 /dev/null /etc/backdrill/env
 sudoedit /etc/backdrill/env
 ```
 
+### Content verification
+
+`backdrill manifest DIR` records the SHA-256, size and modification time of
+every regular file under `DIR` in `DIR/.backdrill-manifest`. Run it in the
+backup job right before the backup, so the manifest is backed up with the
+data:
+
+```bash
+backdrill manifest /var/backups/orders && restic backup /var/backups/orders
+```
+
+and add the check:
+
+```toml
+[[asset.check]]
+type = "manifest"
+path = "/var/backups/orders/.backdrill-manifest"
+# max_missing = 0   # listed files allowed to be absent (deleted before the backup)
+```
+
+Every drill then hashes each restored file and compares:
+
+- same digest: verified;
+- different digest, but the same size and mtime as recorded: **corrupted**
+  (the bytes changed without a write: bit rot, a faulty disk, backend or
+  restore). The drill fails;
+- different digest and a different size or mtime: the application wrote the
+  file after the manifest. Reported, not failed; run the manifest as close to
+  the backup as possible (or on a file-system snapshot) to keep this at zero;
+- missing: the drill fails beyond `max_missing`.
+
+The manifest ends with a trailer, so a truncated one fails the check, and
+entries that point outside `DIR` or through symlinks are refused. It travels
+inside the backup, so it proves the backup restores what was on disk when
+the job ran; it is not tamper-proof against someone who can rewrite both
+data and manifest. For that, keep the digest that `backdrill manifest` prints
+(`sha256 ...`) in your backup job's log. Hashing reads every restored file,
+so large assets take longer to drill.
+
 For `postgres` checks, create the dedicated unprivileged `run_as` user
 (never the `postgres` account of a production host):
 
