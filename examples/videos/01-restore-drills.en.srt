@@ -1,0 +1,47 @@
+1
+00:00:00,000 --> 00:00:07,166
+backdrill proves that backups actually restore. Here is a restic repository with three nightly snapshots of an invoices share.
+
+2
+00:00:07,216 --> 00:00:17,798
+The policy sets the recovery objectives (RPO, RTO, how often to test) and the checks to run on the restored data.
+
+3
+00:00:17,848 --> 00:00:24,361
+Generate an Ed25519 key. Every drill result will be signed with it.
+
+4
+00:00:24,411 --> 00:00:35,733
+doctor checks the setup first. Here it warns that the drill's credentials could delete backups: give it read-only ones.
+
+5
+00:00:35,783 --> 00:00:46,975
+run restores the latest and a random older snapshot into a private scratch directory, checks the data, and records signed evidence.
+
+6
+00:00:47,025 --> 00:00:55,359
+Every night's run is appended to a hash chain, and its head is anchored to write-once storage.
+
+7
+00:00:55,409 --> 00:01:03,871
+status re-verifies all the signed evidence and reports compliance. A non-zero exit code is your alert.
+
+8
+00:01:03,921 --> 00:01:16,691
+The same evidence becomes a Markdown audit report, mapped to controls such as ISO 27001 A.8.13 and CIS 11.5.
+
+9
+00:01:16,741 --> 00:01:27,047
+An auditor needs only the public key and a copy of the anchors to verify the whole ledger independently.
+
+10
+00:01:27,097 --> 00:01:32,047
+Now someone deletes the newest run, for example to hide a failed drill...
+
+11
+00:01:32,097 --> 00:01:45,210
+...and verification catches it: the write-once anchor still records that run. Exit code 1.
+
+12
+00:01:45,260 --> 00:01:48,070
+backdrill: restore drills with signed, tamper-evident evidence.
