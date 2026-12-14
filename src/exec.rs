@@ -21,9 +21,14 @@ const PIPE_GRACE: Duration = Duration::from_secs(5);
 /// nor a restored dump can hang a drill. Daemons that detach their output
 /// (e.g. `pg_ctl start -l log`) are left alone.
 pub fn run(cmd: &mut Command, timeout: Option<Duration>) -> Result<Output> {
+    run_with_input(cmd, None, timeout)
+}
+
+/// Like [`run`], feeding `input` to the child's stdin (then closing it).
+pub fn run_with_input(cmd: &mut Command, input: Option<Vec<u8>>, timeout: Option<Duration>) -> Result<Output> {
     let desc = describe(cmd);
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
@@ -44,6 +49,12 @@ pub fn run(cmd: &mut Command, timeout: Option<Duration>) -> Result<Output> {
         });
     }
     drop(tx);
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // On a thread: a child that does not read its stdin must not block us.
+        std::thread::spawn(move || {
+            let _ = std::io::Write::write_all(&mut stdin, &input);
+        });
+    }
 
     let status = match timeout {
         Some(t) => match child.wait_timeout(t)? {
@@ -136,6 +147,15 @@ mod tests {
         let t = Instant::now();
         assert!(run(Command::new("sh").args(["-c", "sleep 30 & sleep 30"]), Some(Duration::from_millis(200))).is_err());
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn stdin_is_fed() {
+        let out = run_with_input(Command::new("sh").args(["-c", "tr a-z A-Z"]), Some(b"hi".to_vec()), None).unwrap();
+        assert_eq!(out.stdout, b"HI");
+        // A child that never reads a large input still finishes.
+        let big = vec![b'x'; 4 << 20];
+        assert!(run_with_input(&mut Command::new("true"), Some(big), Some(Duration::from_secs(10))).is_ok());
     }
 
     #[test]

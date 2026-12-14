@@ -123,6 +123,10 @@ pub struct Drill {
     #[serde(default)]
     pub rto_met: Option<bool>,
     pub passed: bool,
+    /// Where restore and checks ran, when not on the signing host
+    /// (`[asset.drill.runner]`): the remote backdrill's version and host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<Runner>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

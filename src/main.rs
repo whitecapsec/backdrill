@@ -10,12 +10,48 @@ use backdrill::evidence::{self, Ledger, Verdict};
 use backdrill::policy::Policy;
 use backdrill::{attest, drill, metrics, report, status};
 
+/// Write to stdout, ignoring a closed pipe (`backdrill run | head -1`).
+///
+/// `println!` panics when the reader has gone. Restoring the default SIGPIPE
+/// action instead would kill the process silently, possibly between writing a
+/// ledger entry and publishing its anchor. So output simply stops and the
+/// work finishes; other write errors are reported once on stderr.
+fn emit(args: std::fmt::Arguments) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static GONE: AtomicBool = AtomicBool::new(false);
+    if GONE.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Err(e) = std::io::stdout().lock().write_fmt(args) {
+        GONE.store(true, Ordering::Relaxed);
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("backdrill: warning: writing output: {e}");
+        }
+    }
+}
+
+macro_rules! out {
+    ($($t:tt)*) => { emit(format_args!($($t)*)) };
+}
+
+macro_rules! outln {
+    () => { emit(format_args!("\n")) };
+    ($($t:tt)*) => { emit(format_args!("{}\n", format_args!($($t)*))) };
+}
+
 /// Restore CI for backups: prove they come back, with signed evidence.
 #[derive(Parser)]
 #[command(name = "backdrill", version, about)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum RecordWhen {
+    Always,
+    Suspicious,
 }
 
 #[derive(Subcommand)]
@@ -110,12 +146,15 @@ enum Cmd {
     },
     /// Find the newest snapshot taken before a ransomware-like change (the
     /// clean point). Compares consecutive snapshots' file listings and samples
-    /// changed files' content. Exit 1 if anything looks suspicious.
+    /// changed files' content. Exit 1 if anything looks suspicious or an
+    /// analysis failed. Run it on a schedule with --record and an
+    /// alert_command to hear about an attack early.
     Cleanpoint {
         #[arg(short, long, default_value = "backdrill.toml")]
         config: PathBuf,
-        #[arg(long)]
-        asset: String,
+        /// Only these assets (repeatable). Default: all.
+        #[arg(long = "asset")]
+        assets: Vec<String>,
         /// Examine at most this many of the newest snapshots
         /// [default: the asset's cleanpoint.limit, else 30].
         #[arg(long)]
@@ -131,15 +170,28 @@ enum Cmd {
         /// Timeout for each sample restore.
         #[arg(long, default_value = "1h", value_parser = humantime::parse_duration)]
         timeout: Duration,
+        /// JSON output: one report object for a single --asset, else an array.
         #[arg(long)]
         json: bool,
-        /// Also sign the report with the policy's signing key and write the
-        /// DSSE envelope to this new file (check it with `backdrill verify`).
+        /// Sign the report and write the DSSE envelope to this new file
+        /// (check it with `backdrill verify`). Needs exactly one --asset.
         #[arg(long, value_name = "FILE")]
         sign: Option<PathBuf>,
+        /// Sign the report and keep it with the evidence, where `report`
+        /// includes it: `always`, or only when `suspicious`.
+        #[arg(long, value_name = "WHEN", num_args = 0..=1, default_missing_value = "always")]
+        record: Option<RecordWhen>,
     },
     /// Write a canary file (RFC 3339 timestamp). Run right before each backup.
     Canary { path: PathBuf },
+    /// Record a SHA-256 digest of every file under DIR in DIR/.backdrill-manifest.
+    /// Run right before each backup; the `manifest` check verifies restores
+    /// against it.
+    Manifest { dir: PathBuf },
+    /// Runner side of `[asset.drill.runner]`: one JSON request on stdin,
+    /// one JSON response on stdout.
+    #[command(hide = true)]
+    AgentDrill,
 }
 
 fn main() -> ExitCode {
@@ -155,21 +207,21 @@ fn main() -> ExitCode {
 fn real_main() -> Result<ExitCode> {
     match Cli::parse().cmd {
         Cmd::Init => {
-            print!("{}", include_str!("../examples/policy.toml"));
+            out!("{}", include_str!("../examples/policy.toml"));
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Keygen { out } => {
             let vk = attest::generate_keypair(&out)?;
-            println!("wrote {} (secret, 0600) and {}", out.display(), out.with_extension("pub").display());
-            println!("keyid {}", attest::keyid(&vk));
-            println!("Keep the secret key off the backup host if you can; anyone holding it can forge evidence.");
+            outln!("wrote {} (secret, 0600) and {}", out.display(), out.with_extension("pub").display());
+            outln!("keyid {}", attest::keyid(&vk));
+            outln!("Keep the secret key off the backup host if you can; anyone holding it can forge evidence.");
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Doctor { config, strict, json } => {
             use backdrill::doctor::Level;
             let findings = backdrill::doctor::run(&config);
             if json {
-                println!("{}", serde_json::to_string_pretty(&findings)?);
+                outln!("{}", serde_json::to_string_pretty(&findings)?);
             } else {
                 for f in &findings {
                     let tag = match f.level {
@@ -177,7 +229,7 @@ fn real_main() -> Result<ExitCode> {
                         Level::Warn => "warn",
                         Level::Fail => "FAIL",
                     };
-                    println!("[{tag}] {}: {}", f.scope, f.msg);
+                    outln!("[{tag}] {}: {}", f.scope, f.msg);
                 }
             }
             let worst = findings.iter().map(|f| f.level).max().unwrap_or(Level::Ok);
@@ -191,7 +243,7 @@ fn real_main() -> Result<ExitCode> {
                     eprintln!("warning: asset {} has no checks; a drill will only prove that files came back", a.name);
                 }
             }
-            println!("ok: {} asset(s)", p.assets.len());
+            outln!("ok: {} asset(s)", p.assets.len());
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Run { config, assets, json, snapshot } => cmd_run(&config, &assets, json, snapshot.as_deref()),
@@ -200,13 +252,13 @@ fn real_main() -> Result<ExitCode> {
             let keys = trusted_keys(&policy, &pubkey)?;
             let st = status::evaluate(&policy, &keys, chrono::Utc::now());
             if json {
-                println!("{}", serde_json::to_string_pretty(&st)?);
+                outln!("{}", serde_json::to_string_pretty(&st)?);
             } else {
-                println!("{:<24} {:<6} {:>5}  {:<20}  REASON", "ASSET", "OK", "RUNS", "LAST PASS");
+                outln!("{:<24} {:<6} {:>5}  {:<20}  REASON", "ASSET", "OK", "RUNS", "LAST PASS");
                 for s in &st {
                     let last = s.last_pass.map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or("-".into());
                     let ok = if s.compliant { "yes" } else { "NO" };
-                    println!("{:<24} {:<6} {:>5}  {:<20}  {}", s.asset, ok, s.runs, last, s.reason);
+                    outln!("{:<24} {:<6} {:>5}  {:<20}  {}", s.asset, ok, s.runs, last, s.reason);
                 }
             }
             Ok(if st.iter().all(|s| s.compliant) { ExitCode::SUCCESS } else { ExitCode::from(1) })
@@ -253,10 +305,10 @@ fn real_main() -> Result<ExitCode> {
                     ))
                 });
                 match res {
-                    Ok(what) => println!("ok   {}  {what}", f.display()),
+                    Ok(what) => outln!("ok   {}  {what}", f.display()),
                     Err(e) => {
                         bad = true;
-                        println!("FAIL {}  {e:#}", f.display());
+                        outln!("FAIL {}  {e:#}", f.display());
                     }
                 }
             }
@@ -268,11 +320,11 @@ fn real_main() -> Result<ExitCode> {
                 let l = Ledger::new(&dir);
                 let assets = l.assets()?;
                 if assets.is_empty() {
-                    println!("FAIL {}: no asset ledgers found", dir.display());
+                    outln!("FAIL {}: no asset ledgers found", dir.display());
                     bad = true;
                 }
                 for name in l.unexpected_entries()? {
-                    println!("FAIL {}: unexpected entry {name:?} (not a plain asset directory)", dir.display());
+                    outln!("FAIL {}: unexpected entry {name:?} (not a plain asset directory)", dir.display());
                     bad = true;
                 }
                 // With anchors, an asset that has anchors but no ledger at all
@@ -301,7 +353,7 @@ fn real_main() -> Result<ExitCode> {
                         Ok((entries, anchored, rekor))
                     });
                     match checked {
-                        Ok((entries, anchored, rekor)) => println!(
+                        Ok((entries, anchored, rekor)) => outln!(
                             "ok   {a}: {} run(s), head {}{}{}",
                             entries.len(),
                             entries.last().map(|e| e.digest.as_str()).unwrap_or("-"),
@@ -336,7 +388,7 @@ fn real_main() -> Result<ExitCode> {
                         ),
                         Err(e) => {
                             bad = true;
-                            println!("FAIL {a}: {e:#}");
+                            outln!("FAIL {a}: {e:#}");
                         }
                     }
                 }
@@ -363,50 +415,49 @@ fn real_main() -> Result<ExitCode> {
                         )?;
                         Ok(e)
                     });
-                    report::AssetLedger { asset: a.name.clone(), entries, anchored: checked.dir, rekor: checked.rekor }
+                    let cleanpoints = backdrill::cleanpoint::load_records(&policy.evidence.dir, &a.name, &keys)
+                        .unwrap_or_else(|e| {
+                            vec![backdrill::cleanpoint::Record {
+                                path: policy.evidence.dir.join(&a.name).join(backdrill::cleanpoint::RECORD_DIR),
+                                statement: Err(format!("reading clean-point records: {e:#}")),
+                            }]
+                        });
+                    report::AssetLedger {
+                        asset: a.name.clone(),
+                        entries,
+                        anchored: checked.dir,
+                        rekor: checked.rekor,
+                        cleanpoints,
+                    }
                 })
                 .collect();
             let now = chrono::Utc::now();
             let md = report::markdown(&policy, &ledgers, now - chrono::Duration::from_std(since)?, now);
             match out {
                 Some(p) => std::fs::write(&p, md).with_context(|| format!("writing {}", p.display()))?,
-                None => print!("{md}"),
+                None => out!("{md}"),
             }
             // Same contract as `status`: exit 1 when any asset is not compliant
             // or its evidence does not verify, so CI can gate on the report.
             let ok = status::evaluate(&policy, &keys, now).iter().all(|s| s.compliant);
             Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
-        Cmd::Cleanpoint { config, asset, limit, samples, threshold_bits, timeout, json, sign } => {
-            use backdrill::cleanpoint;
-            let policy = Policy::load(&config)?;
-            let a = policy.asset(&asset).with_context(|| format!("unknown asset {asset:?}"))?;
-            let scratch = policy.evidence.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
-            std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
-            let cp = &a.cleanpoint;
-            let opts = cleanpoint::Options {
-                limit: limit.unwrap_or(cp.limit),
-                samples: samples.unwrap_or(cp.samples),
-                threshold_bits: threshold_bits.unwrap_or(cp.threshold_bits),
-                timeout,
-                scratch,
-                ignore: cp.ignore.clone(),
-            };
-            cleanpoint::check_options(&opts)?;
-            let backend = backdrill::backend::from_source(&a.source);
-            // Load the key first: a missing key must not cost a long analysis.
-            let sk = sign.as_ref().map(|_| attest::load_signing_key(&policy.evidence.signing_key)).transpose()?;
-            let r = cleanpoint::run(&a.name, backend.as_ref(), &opts)?;
-            if let (Some(path), Some(sk)) = (&sign, &sk) {
-                cleanpoint::write_signed(path, &cleanpoint::statement(&r, backend.as_ref(), &opts), sk)?;
-                eprintln!("signed clean-point report written to {}", path.display());
+        Cmd::Cleanpoint { config, assets, limit, samples, threshold_bits, timeout, json, sign, record } => {
+            let args = CleanpointArgs { limit, samples, threshold_bits, timeout, json, sign, record };
+            cmd_cleanpoint(&config, &assets, &args)
+        }
+        Cmd::AgentDrill => {
+            let r = backdrill::remote::agent()?;
+            outln!("{}", serde_json::to_string(&r)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Manifest { dir } => {
+            let w = backdrill::checks::manifest::write(&dir)?;
+            outln!("{}: {} files, {} bytes, sha256 {}", w.path.display(), w.files, w.bytes, w.sha256);
+            if w.skipped > 0 {
+                eprintln!("backdrill: warning: {} file(s) with non-UTF-8 names were not recorded", w.skipped);
             }
-            if json {
-                println!("{}", serde_json::to_string_pretty(&r)?);
-            } else {
-                print!("{}", cleanpoint::render_text(&r));
-            }
-            Ok(if r.suspicious() { ExitCode::from(1) } else { ExitCode::SUCCESS })
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Canary { path } => {
             let tmp = path.with_extension("backdrill-tmp");
@@ -438,7 +489,7 @@ fn cmd_run(config: &Path, only: &[String], json: bool, pinned: Option<&str>) -> 
             Ok(o) => o,
             Err(e) => {
                 all_pass = false;
-                println!("FAIL {} (no evidence written): {e:#}", asset.name);
+                outln!("FAIL {} (no evidence written): {e:#}", asset.name);
                 continue;
             }
         };
@@ -460,10 +511,10 @@ fn cmd_run(config: &Path, only: &[String], json: bool, pinned: Option<&str>) -> 
         }
 
         if json {
-            println!("{}", serde_json::to_string_pretty(&out.statement)?);
+            outln!("{}", serde_json::to_string_pretty(&out.statement)?);
         } else {
             let verdict = if p.verdict == Verdict::Pass { "PASS" } else { "FAIL" };
-            println!(
+            outln!(
                 "{verdict} {} (seq {}, {} drill(s)) -> {}",
                 asset.name,
                 p.chain.sequence,
@@ -471,36 +522,135 @@ fn cmd_run(config: &Path, only: &[String], json: bool, pinned: Option<&str>) -> 
                 out.path.display()
             );
             for d in &p.drills {
-                println!(
-                    "  {:?} {} restored {} files / {} bytes in {} ms ({:?}), total {} ms",
+                outln!(
+                    "  {:?} {} restored {} files / {} bytes in {} ms ({:?}), total {} ms{}",
                     d.pick,
                     &d.snapshot.id[..12],
                     d.restore.files,
                     d.restore.bytes,
                     d.restore.duration_ms,
                     d.scope,
-                    d.total_ms
+                    d.total_ms,
+                    d.runner.as_ref().map(|r| format!(" on {}", r.host)).unwrap_or_default()
                 );
                 for c in &d.checks {
-                    println!("    [{}] {}: {}", if c.passed { "ok" } else { "FAIL" }, c.kind, c.detail);
+                    outln!("    [{}] {}: {}", if c.passed { "ok" } else { "FAIL" }, c.kind, c.detail);
                 }
             }
             for f in &p.failures {
-                println!("  ! {f}");
+                outln!("  ! {f}");
             }
         }
         // Without its anchor, deleting this run later would go unnoticed:
         // that is an operational failure even when the drill passed.
         match &out.anchor {
-            Some(Ok(to)) => println!("  anchored seq {} -> {to}", p.chain.sequence),
+            Some(Ok(to)) => outln!("  anchored seq {} -> {to}", p.chain.sequence),
             Some(Err(e)) => {
                 all_pass = false;
-                println!("FAIL {} anchor not published: {e}", asset.name);
+                outln!("FAIL {} anchor not published: {e}", asset.name);
             }
             None => {}
         }
     }
     Ok(if all_pass { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+struct CleanpointArgs {
+    limit: Option<usize>,
+    samples: Option<usize>,
+    threshold_bits: Option<f64>,
+    timeout: Duration,
+    json: bool,
+    sign: Option<PathBuf>,
+    record: Option<RecordWhen>,
+}
+
+fn cmd_cleanpoint(config: &Path, only: &[String], a: &CleanpointArgs) -> Result<ExitCode> {
+    use backdrill::cleanpoint;
+    let policy = Policy::load(config)?;
+    for name in only {
+        if policy.asset(name).is_none() {
+            bail!("unknown asset {name:?}");
+        }
+    }
+    if a.sign.is_some() && only.len() != 1 {
+        bail!("--sign needs exactly one --asset");
+    }
+    if let Some(p) = a.sign.as_ref().filter(|p| p.exists()) {
+        bail!("{} already exists; --sign never overwrites", p.display());
+    }
+    let scratch = policy.evidence.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
+    // Load the key first: a missing key must not cost a long analysis.
+    let signing = a.sign.is_some() || a.record.is_some();
+    let sk = signing.then(|| attest::load_signing_key(&policy.evidence.signing_key)).transpose()?;
+
+    let mut ok = true;
+    let mut reports = Vec::new();
+    for asset in policy.assets.iter().filter(|x| only.is_empty() || only.contains(&x.name)) {
+        let cp = &asset.cleanpoint;
+        let opts = cleanpoint::Options {
+            limit: a.limit.unwrap_or(cp.limit),
+            samples: a.samples.unwrap_or(cp.samples),
+            threshold_bits: a.threshold_bits.unwrap_or(cp.threshold_bits),
+            timeout: a.timeout,
+            scratch: scratch.clone(),
+            ignore: cp.ignore.clone(),
+        };
+        cleanpoint::check_options(&opts)?;
+        let backend = backdrill::backend::from_source(&asset.source);
+        // One asset's failure must not stop the others.
+        let result = cleanpoint::run(&asset.name, backend.as_ref(), &opts).and_then(|r| {
+            let st = || cleanpoint::statement(&r, backend.as_ref(), &opts);
+            if let (Some(path), Some(sk)) = (&a.sign, &sk) {
+                cleanpoint::write_signed(path, &st(), sk)?;
+                eprintln!("signed clean-point report written to {}", path.display());
+            }
+            let keep = match a.record {
+                Some(RecordWhen::Always) => true,
+                Some(RecordWhen::Suspicious) => r.suspicious(),
+                None => false,
+            };
+            let recorded = match (&sk, keep) {
+                (Some(sk), true) => Some(cleanpoint::record(&policy.evidence.dir, &st(), sk)?),
+                _ => None,
+            };
+            if let Some(p) = &recorded {
+                eprintln!("clean-point report recorded: {}", p.display());
+            }
+            if cleanpoint::alert(&policy.cleanpoint, &policy.evidence.dir, &r, recorded.as_deref(), &scratch)? {
+                eprintln!("alert sent for {} (onset {})", r.asset, r.onset.as_ref().map_or("-", |o| &o.id[..12]));
+            }
+            Ok(r)
+        });
+        if let Some(dir) = &policy.evidence.metrics_dir {
+            let body = cleanpoint::metrics(&asset.name, result.as_ref().ok(), chrono::Utc::now());
+            if let Err(e) = metrics::write_file(dir, &cleanpoint::metrics_file_name(&asset.name), &body) {
+                eprintln!("backdrill: warning: writing clean-point metrics for {}: {e:#}", asset.name);
+            }
+        }
+        match result {
+            Ok(r) => {
+                ok &= !r.suspicious();
+                if !a.json {
+                    out!("{}", cleanpoint::render_text(&r));
+                }
+                reports.push(r);
+            }
+            Err(e) => {
+                ok = false;
+                outln!("FAIL {} clean-point check: {e:#}", asset.name);
+            }
+        }
+    }
+    if a.json {
+        if only.len() == 1 && reports.len() == 1 {
+            outln!("{}", serde_json::to_string_pretty(&reports[0])?);
+        } else {
+            outln!("{}", serde_json::to_string_pretty(&reports)?);
+        }
+    }
+    Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
 fn load_keys(paths: &[PathBuf]) -> Result<Vec<VerifyingKey>> {

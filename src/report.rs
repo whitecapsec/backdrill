@@ -26,6 +26,9 @@ pub struct AssetLedger {
     pub anchored: Option<u64>,
     /// Rekor receipts checked against the ledger; `None` when not configured.
     pub rekor: Option<crate::anchor::RekorChecked>,
+    /// Signed clean-point reports kept with the evidence (`cleanpoint
+    /// --record`), each verified or carrying the reason it failed.
+    pub cleanpoints: Vec<crate::cleanpoint::Record>,
 }
 
 /// `writeln!` into a `String` cannot fail; this drops the `fmt::Result`.
@@ -269,6 +272,11 @@ struct AssetView<'a> {
     rekor: Option<crate::anchor::RekorChecked>,
     /// Entries that finished inside the reporting window.
     window: Vec<&'a Entry>,
+    /// Verified clean-point reports generated inside the window.
+    cleanpoints: Vec<&'a crate::cleanpoint::CleanPointStatement>,
+    /// Clean-point records that failed verification (any time): shown, never
+    /// silently dropped.
+    bad_cleanpoints: Vec<(&'a std::path::Path, &'a str)>,
     now: DateTime<Utc>,
 }
 
@@ -276,6 +284,14 @@ impl<'a> AssetView<'a> {
     fn new(asset: &'a Asset, ledger: Option<&'a AssetLedger>, since: DateTime<Utc>, now: DateTime<Utc>) -> Self {
         let anchored = ledger.and_then(|l| l.anchored);
         let rekor = ledger.and_then(|l| l.rekor.clone());
+        let records: &'a [crate::cleanpoint::Record] = ledger.map_or(&[], |l| l.cleanpoints.as_slice());
+        let cleanpoints = records
+            .iter()
+            .filter_map(|r| r.statement.as_ref().ok())
+            .filter(|st| st.predicate.generated_at >= since && st.predicate.generated_at <= now)
+            .collect();
+        let bad_cleanpoints =
+            records.iter().filter_map(|r| r.statement.as_ref().err().map(|e| (r.path.as_path(), e.as_str()))).collect();
         let ledger = match ledger {
             None => Err("no ledger verification result was supplied for this asset".to_string()),
             Some(l) => l.entries.as_ref().map(|v| v.as_slice()).map_err(|e| format!("{e:#}")),
@@ -290,7 +306,7 @@ impl<'a> AssetView<'a> {
                 .collect(),
             Err(_) => vec![],
         };
-        Self { asset, ledger, anchored, rekor, window, now }
+        Self { asset, ledger, anchored, rekor, window, cleanpoints, bad_cleanpoints, now }
     }
 
     /// Trusted entries; empty when the ledger is broken.
@@ -457,6 +473,7 @@ pub fn markdown(policy: &Policy, ledgers: &[AssetLedger], since: DateTime<Utc>, 
     let mut out = String::new();
     render_header(&mut out, &views, since, now);
     render_summary(&mut out, &views, &orphans);
+    render_incidents(&mut out, &views);
     render_controls(&mut out, &views);
     render_assets(&mut out, &views);
     out
@@ -574,6 +591,81 @@ Restore times are restore plus checks, wall clock; only full (non-sampled) resto
         }
         w!(out);
     }
+}
+
+/// The newest pinned drill of `snapshot` in the window, if any.
+fn pinned_drill_of<'a>(v: &AssetView<'a>, snapshot: &str) -> Option<&'a Entry> {
+    v.window.iter().rev().copied().find(|e| {
+        let p = &e.statement.predicate;
+        p.pinned() && p.drills.iter().any(|d| d.snapshot.id == snapshot)
+    })
+}
+
+fn clean_point_outcome(v: &AssetView, st: &crate::cleanpoint::CleanPointStatement) -> String {
+    let Some(cp) = &st.predicate.report.clean_point else { return "-".into() };
+    match pinned_drill_of(v, &cp.id) {
+        Some(e) => {
+            let p = &e.statement.predicate;
+            let verdict = if p.verdict == Verdict::Pass { "PASS" } else { "**FAIL**" };
+            format!("{verdict} (run #{}, {})", p.chain.sequence, ts(p.finished_at))
+        }
+        None => "not drilled".into(),
+    }
+}
+
+/// Ransomware-style findings (`cleanpoint --record`) and what was done
+/// about them, so the incident record is part of the audit document.
+fn render_incidents(out: &mut String, views: &[AssetView]) {
+    w!(out, "## Incidents and clean points");
+    w!(out);
+    let suspicious: Vec<(&AssetView, &crate::cleanpoint::CleanPointStatement)> = views
+        .iter()
+        .flat_map(|v| v.cleanpoints.iter().filter(|st| st.predicate.report.onset.is_some()).map(move |st| (v, *st)))
+        .collect();
+    let analyses: usize = views.iter().map(|v| v.cleanpoints.len()).sum();
+    let bad: usize = views.iter().map(|v| v.bad_cleanpoints.len()).sum();
+    if suspicious.is_empty() {
+        w!(
+            out,
+            "{}",
+            if analyses == 0 {
+                "No clean-point analyses were recorded in this window.".to_string()
+            } else {
+                format!("{analyses} recorded clean-point analysis(es) in this window; none found a suspicious change.")
+            }
+        );
+    } else {
+        w!(
+            out,
+            "Recorded clean-point analyses that found a ransomware-like change. The clean point is the newest snapshot before the onset; drilling it (`backdrill run --snapshot`) proves it restores. Pinned drills do not count towards compliance."
+        );
+        w!(out);
+        w!(out, "| Asset | Analysed | Onset | Clean point | Clean point drilled |");
+        w!(out, "| --- | --- | --- | --- | --- |");
+        for (v, st) in &suspicious {
+            let r = &st.predicate.report;
+            let snap = |s: &Option<crate::cleanpoint::SnapRef>| {
+                s.as_ref().map_or("-".to_string(), |s| format!("`{}` ({})", cell(short_id(&s.id)), ts(s.time)))
+            };
+            w!(
+                out,
+                "| {} | {} | {} | {} | {} |",
+                cell(&v.asset.name),
+                ts(st.predicate.generated_at),
+                snap(&r.onset),
+                snap(&r.clean_point),
+                clean_point_outcome(v, st)
+            );
+        }
+    }
+    if bad > 0 {
+        w!(out);
+        w!(
+            out,
+            "**{bad} clean-point record(s) FAILED verification** (forged, damaged or signed by an untrusted key); see the asset sections."
+        );
+    }
+    w!(out);
 }
 
 fn render_controls(out: &mut String, views: &[AssetView]) {
@@ -746,6 +838,8 @@ those paths restore and pass checks, but their timings do not demonstrate the RT
     }
     w!(out);
 
+    render_asset_cleanpoints(out, v);
+
     w!(out, "#### Failures");
     w!(out);
     let failing: Vec<_> = v.window.iter().filter(|e| !e.statement.predicate.failures.is_empty()).collect();
@@ -763,6 +857,53 @@ those paths restore and pass checks, but their timings do not demonstrate the RT
     }
 }
 
+fn render_asset_cleanpoints(out: &mut String, v: &AssetView) {
+    let pinned: Vec<&Entry> = v.window.iter().copied().filter(|e| e.statement.predicate.pinned()).collect();
+    if v.cleanpoints.is_empty() && pinned.is_empty() && v.bad_cleanpoints.is_empty() {
+        return;
+    }
+    w!(out, "#### Clean-point analyses and pinned drills");
+    w!(out);
+    if !v.cleanpoints.is_empty() {
+        w!(out, "| Analysed | Snapshots | Result | Onset signals | Clean point | Clean point drilled |");
+        w!(out, "| --- | --- | --- | --- | --- | --- |");
+        for st in &v.cleanpoints {
+            let r = &st.predicate.report;
+            let onset = r.transitions.iter().find(|t| t.suspicious);
+            let signals = onset.map_or("-".to_string(), |t| {
+                t.signals.iter().map(|s| cell(&s.describe())).collect::<Vec<_>>().join("; ")
+            });
+            w!(
+                out,
+                "| {} | {} | {} | {} | {} | {} |",
+                ts(st.predicate.generated_at),
+                r.examined,
+                if r.onset.is_some() { "**suspicious**" } else { "no suspicious change" },
+                signals,
+                r.clean_point.as_ref().map_or("-".to_string(), |c| format!(
+                    "`{}` ({})",
+                    cell(short_id(&c.id)),
+                    ts(c.time)
+                )),
+                clean_point_outcome(v, st)
+            );
+        }
+        w!(out);
+    }
+    if !pinned.is_empty() {
+        w!(
+            out,
+            "{} pinned drill(s) (`run --snapshot`) in this window, listed under runs above; they do not count towards compliance.",
+            pinned.len()
+        );
+        w!(out);
+    }
+    for (path, e) in &v.bad_cleanpoints {
+        w!(out, "**Clean-point record {} FAILED verification:** {}", code(&path.display().to_string()), inline(e));
+        w!(out);
+    }
+}
+
 fn render_run_row(out: &mut String, e: &Entry) {
     let p = &e.statement.predicate;
     let snaps = if p.drills.is_empty() {
@@ -772,7 +913,8 @@ fn render_run_row(out: &mut String, e: &Entry) {
             .iter()
             .map(|d| {
                 let age = (p.started_at - d.snapshot.time).num_seconds();
-                format!("{} `{}` (age {})", pick_name(d.pick), cell(short_id(&d.snapshot.id)), fmt_age(age))
+                let on = d.runner.as_ref().map(|r| format!(", restored on {}", cell(&r.host))).unwrap_or_default();
+                format!("{} `{}` (age {}{on})", pick_name(d.pick), cell(short_id(&d.snapshot.id)), fmt_age(age))
             })
             .collect::<Vec<_>>()
             .join("; ")
@@ -917,6 +1059,7 @@ repository = "/r2"
             checks,
             total_ms,
             rto_met: None,
+            runner: None,
         }
     }
 
@@ -936,12 +1079,14 @@ repository = "/r2"
                 entries: Ok(ledger("db", &[(Verdict::Pass, 1)])),
                 anchored: Some(1),
                 rekor: None,
+                cleanpoints: vec![],
             },
             AssetLedger {
                 asset: "files".into(),
                 entries: Ok(ledger("files", &[(Verdict::Pass, 1)])),
                 anchored: Some(0),
                 rekor: None,
+                cleanpoints: vec![],
             },
         ]);
         assert!(summary_row(&md, "db").contains("anchored through #1"));
@@ -956,12 +1101,14 @@ repository = "/r2"
                 entries: Ok(ledger("db", &[(Verdict::Fail, 10), (Verdict::Pass, 2)])),
                 anchored: None,
                 rekor: None,
+                cleanpoints: vec![],
             },
             AssetLedger {
                 asset: "files".into(),
                 entries: Ok(ledger("files", &[(Verdict::Pass, 1)])),
                 anchored: None,
                 rekor: None,
+                cleanpoints: vec![],
             },
         ]);
         let row = summary_row(&md, "db");
@@ -981,12 +1128,14 @@ repository = "/r2"
                 entries: Ok(ledger("db", &[(Verdict::Pass, 2), (Verdict::Fail, 1)])),
                 anchored: None,
                 rekor: None,
+                cleanpoints: vec![],
             },
             AssetLedger {
                 asset: "files".into(),
                 entries: Ok(ledger("files", &[(Verdict::Pass, 20)])),
                 anchored: None,
                 rekor: None,
+                cleanpoints: vec![],
             },
         ]);
         assert!(summary_row(&md, "db").contains("**NO**: latest drill (#2) failed"), "{md}");
@@ -1002,8 +1151,15 @@ repository = "/r2"
                 entries: Err(anyhow::anyhow!("/e/db/00000002.dsse.json: chain broken (sequence 3)\nsecond line")),
                 anchored: None,
                 rekor: None,
+                cleanpoints: vec![],
             },
-            AssetLedger { asset: "files".into(), entries: Ok(vec![]), anchored: None, rekor: None },
+            AssetLedger {
+                asset: "files".into(),
+                entries: Ok(vec![]),
+                anchored: None,
+                rekor: None,
+                cleanpoints: vec![],
+            },
         ]);
         let row = summary_row(&md, "db");
         assert!(row.contains("**BROKEN**: /e/db/00000002.dsse.json: chain broken (sequence 3) |"), "{row}");
@@ -1028,12 +1184,14 @@ repository = "/r2"
                 entries: Ok(ledger("db", &[(Verdict::Pass, 100)])),
                 anchored: None,
                 rekor: None,
+                cleanpoints: vec![],
             },
             AssetLedger {
                 asset: "files".into(),
                 entries: Ok(ledger("files", &[(Verdict::Pass, 5)])),
                 anchored: None,
                 rekor: None,
+                cleanpoints: vec![],
             },
         ]);
         assert!(md.contains(
@@ -1071,13 +1229,135 @@ for a sampling of in-scope assets (IG2/IG3)."
         let bad = CheckResult { kind: "cmd|x\ny".into(), passed: false, detail: "d".into(), duration_ms: 1 };
         es[0].statement.predicate.drills.push(drill(Scope::Full, 1000, vec![bad], at));
         es[0].statement.predicate.failures.push("check `cmd` | exit 1\n```\nboom".into());
-        let md = render(vec![AssetLedger { asset: "db".into(), entries: Ok(es), anchored: None, rekor: None }]);
+        let md = render(vec![AssetLedger {
+            asset: "db".into(),
+            entries: Ok(es),
+            anchored: None,
+            rekor: None,
+            cleanpoints: vec![],
+        }]);
         assert!(summary_row(&md, "db").contains("| team\\|a |"), "owner escaped");
         let run = md.lines().find(|l| l.starts_with("| 1 |")).unwrap();
         assert!(run.ends_with("| cmd\\|x<br>y |"), "{run}");
         assert!(run.contains("latest `abcdef01` (age 3h)"), "{run}");
         // The failure contains a ``` run, so the fence must be longer.
         assert!(md.contains("````text\n- check `cmd` | exit 1\n```\nboom\n````"), "{md}");
+    }
+
+    fn cleanpoint_statement(
+        at: DateTime<Utc>,
+        clean: &str,
+        onset: Option<&str>,
+    ) -> crate::cleanpoint::CleanPointStatement {
+        use crate::cleanpoint::*;
+        let snap = |id: &str, h: i64| SnapRef { id: id.to_string(), time: at - chrono::Duration::hours(h) };
+        let transitions = onset
+            .map(|o| {
+                vec![Transition {
+                    snapshot: snap(o, 2),
+                    previous: snap(clean, 26),
+                    files: 40,
+                    added: 43,
+                    modified: 0,
+                    removed: 40,
+                    churn: 0.0,
+                    signals: vec![Signal::MassRename { extension: "locked".into(), count: 40, examples: vec![] }],
+                    suspicious: true,
+                    sample_error: None,
+                }]
+            })
+            .unwrap_or_default();
+        let report = Report {
+            asset: "db".into(),
+            examined: 5,
+            baseline: Some(snap("base", 100)),
+            transitions,
+            onset: onset.map(|o| snap(o, 2)),
+            clean_point: Some(snap(clean, 26)),
+            tainted: onset.map(|o| vec![o.to_string()]).unwrap_or_default(),
+            notes: vec![],
+        };
+        crate::attest::Statement {
+            type_: crate::attest::STATEMENT_TYPE.into(),
+            subject: vec![],
+            predicate_type: PREDICATE_TYPE.into(),
+            predicate: CleanPointPredicate {
+                asset: "db".into(),
+                generated_at: at,
+                runner: crate::evidence::Runner { tool: "backdrill".into(), version: "x".into(), host: "h".into() },
+                backend: crate::evidence::BackendInfo {
+                    kind: "restic".into(),
+                    version: "x".into(),
+                    location: "/r".into(),
+                },
+                settings: Settings { limit: 30, samples: 20, threshold_bits: 7.5, ignore: vec![] },
+                report,
+            },
+        }
+    }
+
+    #[test]
+    fn incidents_clean_points_and_pinned_drills_are_reported() {
+        use crate::cleanpoint::Record;
+        // Scheduled pass, then a pinned drill of the clean point.
+        let mut es = ledger("db", &[(Verdict::Pass, 3), (Verdict::Pass, 1)]);
+        let at = es[1].statement.predicate.started_at;
+        let mut d = drill(Scope::Full, 5_000, vec![], at);
+        d.pick = Pick::Pinned;
+        d.snapshot.id = "c1ea9000".repeat(8);
+        es[1].statement.predicate.drills.push(d);
+        let records = vec![
+            Record {
+                path: "/e/db/cleanpoint/a.dsse.json".into(),
+                statement: Ok(cleanpoint_statement(days_ago(2), &"c1ea9000".repeat(8), Some(&"0bad0000".repeat(8)))),
+            },
+            Record {
+                path: "/e/db/cleanpoint/b.dsse.json".into(),
+                statement: Ok(cleanpoint_statement(days_ago(1), &"c1ea9000".repeat(8), None)),
+            },
+            Record {
+                path: "/e/db/cleanpoint/forged.dsse.json".into(),
+                statement: Err("no valid signature from a trusted key".into()),
+            },
+            // Outside the 90-day window: not listed.
+            Record {
+                path: "/e/db/cleanpoint/old.dsse.json".into(),
+                statement: Ok(cleanpoint_statement(days_ago(200), "old", Some("older"))),
+            },
+        ];
+        let md = render(vec![AssetLedger {
+            asset: "db".into(),
+            entries: Ok(es),
+            anchored: None,
+            rekor: None,
+            cleanpoints: records,
+        }]);
+        let incidents = &md[md.find("## Incidents and clean points").unwrap()..md.find("## Control mapping").unwrap()];
+        assert!(incidents.contains("| db |"), "{incidents}");
+        assert!(incidents.contains("`0bad0000` ("), "onset listed: {incidents}");
+        assert!(incidents.contains("`c1ea9000` ("), "clean point listed: {incidents}");
+        assert!(incidents.contains("PASS (run #2"), "clean point drill linked: {incidents}");
+        assert!(incidents.contains("1 clean-point record(s) FAILED verification"), "{incidents}");
+        assert!(!incidents.contains("older"), "{incidents}");
+        let asset = &md[md.find("#### Clean-point analyses and pinned drills").unwrap()..];
+        assert!(asset.contains("**suspicious**") && asset.contains("no suspicious change"), "{asset}");
+        assert!(asset.contains("40 file(s) renamed to *.locked"), "{asset}");
+        assert!(asset.contains("1 pinned drill(s)"), "{asset}");
+        assert!(asset.contains("forged.dsse.json") && asset.contains("FAILED verification"), "{asset}");
+        assert!(md.contains("| pinned `"), "pinned pick shown in runs: {md}");
+        // Pinned drills never change compliance.
+        assert!(summary_row(&md, "db").contains("| yes |"), "{md}");
+
+        // No analyses at all: one plain sentence, no asset subsection.
+        let md = render(vec![AssetLedger {
+            asset: "db".into(),
+            entries: Ok(ledger("db", &[(Verdict::Pass, 1)])),
+            anchored: None,
+            rekor: None,
+            cleanpoints: vec![],
+        }]);
+        assert!(md.contains("No clean-point analyses were recorded in this window."), "{md}");
+        assert!(!md.contains("#### Clean-point analyses"));
     }
 
     #[test]
@@ -1087,7 +1367,13 @@ for a sampling of in-scope assets (IG2/IG3)."
         es[0].statement.predicate.drills.push(drill(Scope::Full, 40 * 60_000, vec![], at));
         let at = es[1].statement.predicate.started_at;
         es[1].statement.predicate.drills.push(drill(Scope::Partial, 5_000, vec![], at));
-        let md = render(vec![AssetLedger { asset: "db".into(), entries: Ok(es), anchored: None, rekor: None }]);
+        let md = render(vec![AssetLedger {
+            asset: "db".into(),
+            entries: Ok(es),
+            anchored: None,
+            rekor: None,
+            cleanpoints: vec![],
+        }]);
         assert!(summary_row(&md, "db").contains("40m vs RTO 30m: **MISSED**"), "{md}");
         assert!(md.contains("1 drill(s) in this window were partial"), "{md}");
         assert!(md.contains("do not demonstrate the RTO"));
@@ -1096,7 +1382,13 @@ for a sampling of in-scope assets (IG2/IG3)."
         let mut es = ledger("db", &[(Verdict::Pass, 1)]);
         let at = es[0].statement.predicate.started_at;
         es[0].statement.predicate.drills.push(drill(Scope::Partial, 5_000, vec![], at));
-        let md = render(vec![AssetLedger { asset: "db".into(), entries: Ok(es), anchored: None, rekor: None }]);
+        let md = render(vec![AssetLedger {
+            asset: "db".into(),
+            entries: Ok(es),
+            anchored: None,
+            rekor: None,
+            cleanpoints: vec![],
+        }]);
         assert!(summary_row(&md, "db").contains("no full restore in window"), "{md}");
     }
 
@@ -1107,6 +1399,7 @@ for a sampling of in-scope assets (IG2/IG3)."
             entries: Ok(ledger("db", &[(Verdict::Fail, 60), (Verdict::Pass, 1)])),
             anchored: None,
             rekor: None,
+            cleanpoints: vec![],
         }]);
         assert!(summary_row(&md, "db").contains("| 1 | 1/1 (100%) |"), "{md}");
         assert!(md.contains("1 other run(s) fall outside the window"));

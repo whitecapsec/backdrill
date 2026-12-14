@@ -255,6 +255,12 @@ fn asset_checks(
         Err(e) => out.warn(a, format!("write probe failed: {e:#}")),
     }
 
+    if let Some(r) = &asset.drill.runner {
+        runner_preflight(a, r, out);
+        // Scratch space and check tools are the runner's, not this host's.
+        return;
+    }
+
     if asset.drill.include.is_empty() {
         match (backend.restore_size(latest), free) {
             (Ok(Some(size)), Some(free)) if (free as f64) < size as f64 * SPACE_HEADROOM => {
@@ -275,6 +281,33 @@ fn asset_checks(
         if let Check::Postgres(pg) = c {
             postgres_preflight(a, pg, out);
         }
+    }
+}
+
+/// The runner answers `--version` with a compatible backdrill.
+fn runner_preflight(a: &str, r: &crate::policy::RunnerConfig, out: &mut Out) {
+    let label = r.command.join(" ");
+    let mut c = Command::new(&r.command[0]);
+    c.args(&r.command[1..]).arg("--version");
+    match exec::run_ok(&mut c, Some(Duration::from_secs(120))) {
+        Ok(o) => {
+            let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let ours = format!("backdrill {}", env!("CARGO_PKG_VERSION"));
+            if v == ours {
+                out.ok(
+                    a,
+                    format!(
+                        "drill runner `{label}` answers ({v}); scratch space and check tools are checked by its drills"
+                    ),
+                );
+            } else {
+                out.warn(
+                    a,
+                    format!("drill runner `{label}` runs {v:?}, this host {ours:?}: keep them on the same release"),
+                );
+            }
+        }
+        Err(e) => out.fail(a, format!("drill runner `{label}` is not usable: {e:#}")),
     }
 }
 

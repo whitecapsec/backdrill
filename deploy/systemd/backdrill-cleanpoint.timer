@@ -1,0 +1,16 @@
+# Optional: run the clean-point watch (see backdrill-cleanpoint.service).
+# There is nothing new to judge until a backup has run, so match the schedule
+# to your backups; every 6 hours suits nightly or more frequent backups.
+
+[Unit]
+Description=Periodic backdrill clean-point watch
+Documentation=https://github.com/rootbid/fix-bt/blob/main/docs/install.md
+
+[Timer]
+OnCalendar=*-*-* 00/6:30:00
+RandomizedDelaySec=20min
+Persistent=true
+Unit=backdrill-cleanpoint.service
+
+[Install]
+WantedBy=timers.target

@@ -17,6 +17,7 @@ pub mod exec;
 pub mod metrics;
 pub mod policy;
 pub mod rekor;
+pub mod remote;
 pub mod report;
 pub mod select;
 pub mod status;

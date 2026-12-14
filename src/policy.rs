@@ -39,8 +39,25 @@ pub mod hduration {
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub evidence: EvidenceConfig,
+    /// Settings for scheduled `backdrill cleanpoint` checks.
+    #[serde(default)]
+    pub cleanpoint: CleanpointGlobal,
     #[serde(rename = "asset", default)]
     pub assets: Vec<Asset>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanpointGlobal {
+    /// Shell command run when `cleanpoint` finds a new onset (once per
+    /// onset, not every run). Gets `BACKDRILL_ASSET`, `BACKDRILL_ONSET`,
+    /// `BACKDRILL_ONSET_TIME`, `BACKDRILL_CLEAN_POINT`,
+    /// `BACKDRILL_CLEAN_POINT_TIME`, `BACKDRILL_REPORT_FILE` (the text report)
+    /// and, when recorded, `BACKDRILL_RECORD`.
+    #[serde(default)]
+    pub alert_command: Option<String>,
+    #[serde(with = "hduration::option", default)]
+    pub alert_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -304,12 +321,35 @@ pub struct DrillConfig {
     /// Restore only these snapshot paths (sampled restore). Empty = full.
     #[serde(default)]
     pub include: Vec<String>,
+    /// Restore and check somewhere else: another host, a fresh container.
+    #[serde(default)]
+    pub runner: Option<RunnerConfig>,
 }
 
 impl Default for DrillConfig {
     fn default() -> Self {
-        Self { pick: default_pick(), include: vec![] }
+        Self { pick: default_pick(), include: vec![], runner: None }
     }
+}
+
+/// A command prefix that runs `backdrill` on the restore target, e.g.
+/// `["ssh", "-T", "dr-host", "backdrill"]` or
+/// `["docker", "run", "--rm", "-i", "backdrill-dr", "backdrill"]`.
+/// backdrill appends `agent-drill` and talks JSON over stdin/stdout.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerConfig {
+    pub command: Vec<String>,
+    /// Local environment variables to hand to the runner (e.g. read-only
+    /// storage credentials). The repository password is always handed over.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Scratch directory on the runner. Defaults to its temp directory.
+    #[serde(default)]
+    pub scratch_dir: Option<PathBuf>,
+    /// Upper bound for one remote drill (connection, restore and checks).
+    #[serde(with = "hduration::option", default)]
+    pub timeout: Option<Duration>,
 }
 
 fn default_pick() -> Vec<Pick> {
@@ -337,6 +377,16 @@ pub enum Check {
         path: String,
         #[serde(with = "hduration")]
         max_lag: Duration,
+    },
+    /// Every file listed in a manifest written by `backdrill manifest DIR`
+    /// before the backup must restore with the same SHA-256 digest.
+    Manifest {
+        /// Snapshot path of the manifest (`DIR/.backdrill-manifest`).
+        path: String,
+        /// Listed files that may be absent from the restore (deleted between
+        /// the manifest and the backup). Default 0.
+        #[serde(default)]
+        max_missing: u64,
     },
     /// Ransomware heuristic: share of restored files that look encrypted.
     Entropy {
@@ -402,6 +452,7 @@ impl Check {
             Check::Sha256 { .. } => "sha256",
             Check::Size { .. } => "size",
             Check::Canary { .. } => "canary",
+            Check::Manifest { .. } => "manifest",
             Check::Entropy { .. } => "entropy",
             Check::Command { .. } => "command",
             Check::Postgres(_) => "postgres",
@@ -453,6 +504,18 @@ impl Policy {
             if let Some(g) = cp.ignore.iter().find(|g| !(g.starts_with('/') || g.starts_with("**"))) {
                 bail!("asset {}: cleanpoint.ignore {g:?} must be an absolute path glob (or start with **)", a.name);
             }
+            if let Some(r) = &a.drill.runner {
+                if r.command.is_empty() || r.command[0].is_empty() {
+                    bail!("asset {}: drill.runner.command must not be empty", a.name);
+                }
+                if let Some(v) = r.env.iter().find(|v| {
+                    v.is_empty()
+                        || v.starts_with(|c: char| c.is_ascii_digit())
+                        || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                }) {
+                    bail!("asset {}: drill.runner.env {v:?} is not an environment variable name", a.name);
+                }
+            }
             if a.drill.pick.contains(&Pick::Pinned) {
                 bail!("asset {}: drill.pick cannot be \"pinned\"; use `backdrill run --snapshot`", a.name);
             }
@@ -477,7 +540,10 @@ impl Policy {
             }
             for c in &a.checks {
                 let paths: Vec<&str> = match c {
-                    Check::Exists { path } | Check::Sha256 { path, .. } | Check::Canary { path, .. } => vec![path],
+                    Check::Exists { path }
+                    | Check::Sha256 { path, .. }
+                    | Check::Canary { path, .. }
+                    | Check::Manifest { path, .. } => vec![path],
                     Check::Postgres(p) => vec![&p.dump],
                     _ => vec![],
                 };

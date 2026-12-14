@@ -80,15 +80,20 @@ pub fn last_success(entries: &[Entry]) -> Option<i64> {
 }
 
 pub fn write(dir: &Path, asset: &str, body: &str) -> Result<PathBuf> {
+    write_file(dir, &format!("backdrill_{asset}.prom"), body)
+}
+
+/// Atomically replace `dir/name` (a textfile-collector `.prom` file).
+pub fn write_file(dir: &Path, name: &str, body: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(format!("backdrill_{asset}.prom"));
-    let tmp = dir.join(format!(".backdrill_{asset}.prom.tmp"));
+    let path = dir.join(name);
+    let tmp = dir.join(format!(".{name}.tmp"));
     std::fs::write(&tmp, body)?;
     std::fs::rename(&tmp, &path)?;
     Ok(path)
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 

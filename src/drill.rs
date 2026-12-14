@@ -140,7 +140,10 @@ pub fn run_with_backend(
 
     let mut drills = Vec::new();
     for p in picked {
-        let d = drill_one(asset, backend, &p, &scratch_base);
+        let d = match &asset.drill.runner {
+            Some(r) => crate::remote::drill(asset, r, &p),
+            None => drill_one(asset, backend, &p, &scratch_base),
+        };
         if !d.passed {
             let why: Vec<String> = std::iter::once(d.restore.error.clone())
                 .flatten()
@@ -253,7 +256,7 @@ fn fmt_secs(s: i64) -> String {
     humantime::format_duration(Duration::from_secs(s.max(0) as u64)).to_string()
 }
 
-fn drill_one(asset: &Asset, backend: &dyn Backend, p: &select::Picked, scratch_base: &Path) -> Drill {
+pub(crate) fn drill_one(asset: &Asset, backend: &dyn Backend, p: &select::Picked, scratch_base: &Path) -> Drill {
     let scope = if asset.drill.include.is_empty() { Scope::Full } else { Scope::Partial };
     let mut drill = Drill {
         pick: p.pick,
@@ -265,6 +268,7 @@ fn drill_one(asset: &Asset, backend: &dyn Backend, p: &select::Picked, scratch_b
         total_ms: 0,
         rto_met: None,
         passed: false,
+        runner: None,
     };
     let scratch = match private_tempdir(scratch_base) {
         Ok(s) => s,

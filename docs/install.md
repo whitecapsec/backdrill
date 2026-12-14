@@ -105,6 +105,45 @@ sudo install -m 0600 /dev/null /etc/backdrill/env
 sudoedit /etc/backdrill/env
 ```
 
+### Content verification
+
+`backdrill manifest DIR` records the SHA-256, size and modification time of
+every regular file under `DIR` in `DIR/.backdrill-manifest`. Run it in the
+backup job right before the backup, so the manifest is backed up with the
+data:
+
+```bash
+backdrill manifest /var/backups/orders && restic backup /var/backups/orders
+```
+
+and add the check:
+
+```toml
+[[asset.check]]
+type = "manifest"
+path = "/var/backups/orders/.backdrill-manifest"
+# max_missing = 0   # listed files allowed to be absent (deleted before the backup)
+```
+
+Every drill then hashes each restored file and compares:
+
+- same digest: verified;
+- different digest, but the same size and mtime as recorded: **corrupted**
+  (the bytes changed without a write: bit rot, a faulty disk, backend or
+  restore). The drill fails;
+- different digest and a different size or mtime: the application wrote the
+  file after the manifest. Reported, not failed; run the manifest as close to
+  the backup as possible (or on a file-system snapshot) to keep this at zero;
+- missing: the drill fails beyond `max_missing`.
+
+The manifest ends with a trailer, so a truncated one fails the check, and
+entries that point outside `DIR` or through symlinks are refused. It travels
+inside the backup, so it proves the backup restores what was on disk when
+the job ran; it is not tamper-proof against someone who can rewrite both
+data and manifest. For that, keep the digest that `backdrill manifest` prints
+(`sha256 ...`) in your backup job's log. Hashing reads every restored file,
+so large assets take longer to drill.
+
 For `postgres` checks, create the dedicated unprivileged `run_as` user
 (never the `postgres` account of a production host):
 
@@ -419,6 +458,107 @@ sudo backdrill run -c /etc/backdrill/backdrill.toml --asset orders --snapshot f4
 signed and chained like any other, with the pick recorded as `pinned`, but
 it does not count towards compliance either way: drilling an old snapshot
 says nothing about today's backups.
+
+The audit report (`backdrill report`) lists both under **Incidents and
+clean points**: each recorded analysis that found an onset, its clean point,
+and whether that clean point was drilled and passed.
+
+### Watching on a schedule
+
+Run the analysis after each backup so an attack is noticed while the clean
+point is still within retention. Tell backdrill how to raise the alarm in the
+policy:
+
+```toml
+[cleanpoint]
+# Run with sh -c when a suspicious change is found, once per onset.
+alert_command = "/usr/local/bin/notify-oncall"
+alert_timeout = "60s"
+```
+
+The command gets `BACKDRILL_ASSET`, `BACKDRILL_ONSET`,
+`BACKDRILL_ONSET_TIME`, `BACKDRILL_CLEAN_POINT`,
+`BACKDRILL_CLEAN_POINT_TIME` (unset if no clean point is in range),
+`BACKDRILL_REPORT_FILE` (the text report, deleted afterwards) and
+`BACKDRILL_RECORD` (the signed record, with `--record`). It does not run
+again for the same onset unless it failed; once an analysis is clean again,
+the next onset alerts afresh.
+
+```bash
+sudo systemctl enable --now backdrill-cleanpoint.timer
+```
+
+The timer runs `backdrill cleanpoint --record suspicious` every 6 hours for
+every asset. `--record suspicious` keeps a signed report under
+`<evidence.dir>/<asset>/cleanpoint/` whenever something is found
+(`--record` alone keeps every analysis), which `report` picks up. The unit
+also fails (exit 1) so `OnFailure=` works, and with `metrics_dir` set it
+writes `backdrill-cleanpoint-<asset>.prom`:
+
+```yaml
+      - alert: BackdrillSuspiciousChange
+        expr: backdrill_cleanpoint_suspicious == 1
+      - alert: BackdrillCleanpointFailing
+        expr: backdrill_cleanpoint_success == 0
+```
+
+Other gauges: `backdrill_cleanpoint_last_run_timestamp_seconds`,
+`backdrill_cleanpoint_snapshots_examined`,
+`backdrill_cleanpoint_onset_timestamp_seconds`,
+`backdrill_cleanpoint_clean_point_timestamp_seconds`.
+
+## 9. Restoring on a fresh host
+
+A restore on the backup host itself proves less than it seems: the engine,
+the password, the Postgres binaries and the disk are all already there. In a
+real disaster they are not. With a drill runner, backdrill keeps listing,
+picking, signing and anchoring on this host but sends each restore and its
+checks to another machine or a throwaway container:
+
+```toml
+[asset.drill.runner]
+# A command prefix that runs `backdrill` there; `agent-drill` is appended.
+command = ["ssh", "-T", "-o", "BatchMode=yes", "backdrill@dr-host", "backdrill"]
+# Local variables handed to the runner, e.g. read-only storage credentials.
+env = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+scratch_dir = "/srv/drill"   # on the runner; default its temp directory
+timeout = "12h"              # connection + restore + checks; default 24h
+```
+
+A fresh container per drill (nothing survives between drills):
+
+```toml
+command = ["docker", "run", "--rm", "-i", "--network=host",
+           "-v", "/usr/local/bin/backdrill:/usr/local/bin/backdrill:ro",
+           "registry.example.com/dr-image:latest", "backdrill"]
+```
+
+`kubectl exec -i <pod> -- backdrill` or `kubectl run --rm -i ...` work the
+same way.
+
+How it works:
+
+- For each picked snapshot backdrill runs the command with `agent-drill`
+  appended, writes one JSON request to its stdin (the asset's source and
+  checks, the snapshot, and the variables) and reads one JSON result back.
+  Use `ssh -T` with a key and no `SendEnv`, so nothing else leaks.
+- The repository password is resolved **here** (`password_env`,
+  `password_file` or `password_command`) and sent in the request, never on
+  a command line. The runner needs no secret store of its own, only the
+  `backdrill` binary, the backup engine and whatever the checks use
+  (`psql`, `initdb`, ...).
+- Paths in `[asset.source]` (`binary`, Kopia's `config_file` and
+  `cache_dir`) and `scratch_dir` refer to the runner.
+- Restore time, check time and so the RTO are measured on the runner. The
+  evidence names it: each drill carries `runner.host`, `run` prints
+  `on <host>`, and the report says `restored on <host>`.
+- This host still decides the verdict from its own policy, and checks that
+  the runner drilled the requested snapshot with the policy's checks. The
+  runner is trusted to report honestly, as this host is; run it under an
+  account that can do nothing but drills.
+- An unreachable runner, a crash or a timeout is a failed drill on record.
+- `backdrill doctor` checks that the runner answers and runs the same
+  backdrill version. Keep both on the same release.
 
 ## Kubernetes
 

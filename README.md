@@ -19,6 +19,7 @@ Why this exists, with sources: [docs/market-research.md](docs/market-research.md
    | Check | Catches |
    | --- | --- |
    | `canary` | Backup ran but captured stale data (dump step silently failed) |
+   | `manifest` | Any file whose restored bytes differ from what was on disk at backup time (per-file SHA-256 from `backdrill manifest`) |
    | `exists`, `sha256`, `size` | Missing files, corruption, truncated backups |
    | `entropy` | Ransomware-encrypted files that were faithfully backed up |
    | `postgres` | Dump that does not load; SQL assertions on row counts etc. (throwaway cluster, no TCP listener) |
@@ -32,6 +33,13 @@ Why this exists, with sources: [docs/market-research.md](docs/market-research.md
 
 Infrastructure errors (wrong password, repo unreachable, empty repo) are
 recorded as **failed drills with evidence**, not swallowed.
+
+Restores can run on **another host or a fresh container** instead of the
+signing host (`[asset.drill.runner]`, e.g. `ssh dr-host backdrill` or
+`docker run --rm -i ...`): the realistic disaster-recovery case, where the
+engine, password and tools must come from somewhere else. The evidence names
+the host the data was restored on. See
+[the install guide](docs/install.md#9-restoring-on-a-fresh-host).
 
 ## Quick start
 
@@ -57,10 +65,14 @@ backdrill init > /etc/backdrill/backdrill.toml   # then edit
 backdrill validate -c /etc/backdrill/backdrill.toml
 ```
 
-In the backup job, write a canary right before the backup:
+In the backup job, write a canary before the dump and a content manifest
+right before the backup:
 
 ```bash
-backdrill canary /var/backups/orders/.canary && pg_dump -Fc orders > /var/backups/orders/orders.dump && restic backup /var/backups/orders
+backdrill canary /var/backups/orders/.canary \
+  && pg_dump -Fc orders > /var/backups/orders/orders.dump \
+  && backdrill manifest /var/backups/orders \
+  && restic backup /var/backups/orders
 ```
 
 Then schedule the drill (cron, systemd timer, Kubernetes CronJob) and alert on
@@ -111,7 +123,11 @@ before restoring from it:
 backdrill run -c /etc/backdrill/backdrill.toml --asset orders --snapshot f4b9938b
 ```
 
-See [the install guide](docs/install.md#8-incident-response-finding-a-clean-point).
+Run it on a schedule (`cleanpoint --record suspicious`, systemd timer
+included) to be alerted through `[cleanpoint] alert_command` and metrics when
+a backup captures an attack, and `report` lists each incident with its clean
+point and whether that clean point was drilled. See
+[the install guide](docs/install.md#8-incident-response-finding-a-clean-point).
 
 Exit codes: `0` all good; `1` a drill failed, an asset is not compliant,
 evidence does not verify, or `cleanpoint` found a suspicious change (`run`,

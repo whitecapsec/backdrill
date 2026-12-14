@@ -194,6 +194,48 @@ fn stale_dump_is_caught() {
     bd().args(["run", "-c"]).arg(&cfg).assert().code(1).stdout(contains("captured stale data"));
 }
 
+/// Content verification: a file whose bytes changed without a write (same
+/// size and mtime as the manifest recorded) between manifest and backup is
+/// reported as corrupted; one rewritten normally is only "changed".
+#[test]
+fn manifest_catches_silent_corruption() {
+    if !have_restic() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    std::fs::create_dir_all(data.join("db")).unwrap();
+    std::fs::write(data.join("README.txt"), "hello\n".repeat(100)).unwrap();
+    for i in 0..5 {
+        std::fs::write(data.join(format!("db/t{i}.dat")), format!("row {i}\n").repeat(300)).unwrap();
+    }
+    restic(&repo, &["init"]);
+    bd().arg("canary").arg(data.join(".canary")).assert().success();
+    bd().arg("manifest").arg(&data).assert().success().stdout(contains("7 files"));
+    restic(&repo, &["backup", data.to_str().unwrap()]);
+    bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
+    let cfg = write_policy(tmp.path(), &repo, &data);
+    let policy = std::fs::read_to_string(&cfg).unwrap()
+        + &format!("[[asset.check]]\ntype = \"manifest\"\npath = \"{}\"\n", data.join(".backdrill-manifest").display());
+    std::fs::write(&cfg, policy).unwrap();
+    bd().args(["run", "-c"]).arg(&cfg).assert().success().stdout(contains("PASS files"));
+
+    // Flip one byte of t2.dat behind the file system's back (mtime restored),
+    // and rewrite t3.dat normally; then back up again.
+    let t2 = data.join("db/t2.dat");
+    let mtime = std::fs::metadata(&t2).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&t2).unwrap();
+    bytes[10] ^= 0x20;
+    std::fs::write(&t2, bytes).unwrap();
+    std::fs::File::options().write(true).open(&t2).unwrap().set_modified(mtime).unwrap();
+    std::fs::write(data.join("db/t3.dat"), "rewritten\n").unwrap();
+    restic(&repo, &["backup", data.to_str().unwrap()]);
+    let out = bd().args(["run", "--json", "-c"]).arg(&cfg).assert().code(1).get_output().stdout.clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("1 file(s) CORRUPTED") && out.contains("db/t2.dat"), "{out}");
+    assert!(out.contains("1 changed after it") && out.contains("db/t3.dat"), "{out}");
+}
+
 #[test]
 fn wrong_password_is_a_recorded_failure() {
     if !have_restic() {
@@ -395,4 +437,115 @@ fn anchors_catch_deleted_runs() {
         .assert()
         .code(1)
         .stdout(contains("FAIL files"));
+}
+
+/// A reader that goes away (`backdrill run | head -0`) must not crash the
+/// run or cut it short: the ledger entry and its anchor are still written.
+#[test]
+fn closed_stdout_does_not_cut_a_run_short() {
+    if !have_restic() {
+        eprintln!("skipping: restic not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("README.txt"), "hello from the source system\n".repeat(50)).unwrap();
+    for i in 0..10 {
+        std::fs::write(data.join(format!("doc{i}.txt")), format!("ledger line {i}\n").repeat(200)).unwrap();
+    }
+    restic(&repo, &["init"]);
+    bd().arg("canary").arg(data.join(".canary")).assert().success();
+    restic(&repo, &["backup", data.to_str().unwrap()]);
+    bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
+    let cfg = write_policy(tmp.path(), &repo, &data);
+    let anchors = tmp.path().join("anchors");
+    let policy = std::fs::read_to_string(&cfg).unwrap().replacen(
+        "[[asset]]",
+        &format!("[evidence.anchor]\ndir = \"{}\"\n\n[[asset]]", anchors.display()),
+        1,
+    );
+    std::fs::write(&cfg, policy).unwrap();
+
+    let bin = assert_cmd::cargo::cargo_bin("backdrill");
+    for args in ["run", "status", "report"] {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(format!("\"$0\" {args} -c \"$1\" | head -c 0"))
+            .arg(&bin)
+            .arg(&cfg)
+            .env("E2E_RESTIC_PASSWORD", PW)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("panicked"), "{args}: {stderr}");
+        assert!(!stderr.contains("Broken pipe"), "{args}: {stderr}");
+    }
+    assert_eq!(ledger_entries(&tmp.path().join("evidence/files")).len(), 1);
+    assert!(anchors.join("files/00000001.json").exists(), "anchor published despite the closed pipe");
+}
+
+/// `[asset.drill.runner]`: restore and check through a command prefix (here
+/// a scrubbed environment standing in for ssh or a fresh container). The
+/// password travels in the request, the evidence names the runner host, and
+/// a broken runner is a recorded failure.
+#[test]
+fn drill_on_a_separate_runner() {
+    if !have_restic() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("README.txt"), "hello from the source system\n".repeat(50)).unwrap();
+    for i in 0..6 {
+        std::fs::write(data.join(format!("doc{i}.txt")), format!("ledger line {i}\n").repeat(200)).unwrap();
+    }
+    restic(&repo, &["init"]);
+    bd().arg("canary").arg(data.join(".canary")).assert().success();
+    bd().arg("manifest").arg(&data).assert().success();
+    restic(&repo, &["backup", data.to_str().unwrap()]);
+    bd().args(["keygen", "--out"]).arg(tmp.path().join("runner.key")).assert().success();
+    let cfg = write_policy(tmp.path(), &repo, &data);
+    let bin = assert_cmd::cargo::cargo_bin("backdrill");
+    let runner_scratch = tmp.path().join("dr-scratch");
+    let path = std::env::var("PATH").unwrap();
+    let runner = format!(
+        "[asset.drill.runner]\ncommand = [\"env\", \"-i\", \"PATH={path}\", \"HOSTNAME=dr-fresh-host\", \"{}\"]\n\
+         scratch_dir = \"{}\"\ntimeout = \"5m\"\n\n[[asset.check]]\ntype = \"manifest\"\npath = \"{}\"\n",
+        bin.display(),
+        runner_scratch.display(),
+        data.join(".backdrill-manifest").display()
+    );
+    let policy =
+        std::fs::read_to_string(&cfg).unwrap().replace("pick = [\"latest\", \"random\"]\n", "pick = [\"latest\"]\n");
+    std::fs::write(&cfg, policy + &runner).unwrap();
+
+    bd().args(["validate", "-c"]).arg(&cfg).assert().success();
+    bd().args(["run", "-c"])
+        .arg(&cfg)
+        .assert()
+        .success()
+        .stdout(contains("PASS files"))
+        .stdout(contains("on dr-fresh-host"));
+    assert!(runner_scratch.is_dir() && std::fs::read_dir(&runner_scratch).unwrap().next().is_none(), "scratch cleaned");
+    bd().args(["verify", "--pubkey"])
+        .arg(tmp.path().join("runner.pub"))
+        .arg("--ledger")
+        .arg(tmp.path().join("evidence"))
+        .assert()
+        .success();
+    let out = bd().args(["run", "--json", "-c"]).arg(&cfg).assert().success().get_output().stdout.clone();
+    let st: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let d = &st["predicate"]["drills"][0];
+    assert_eq!(d["runner"]["host"], "dr-fresh-host", "{d}");
+    assert_eq!(d["checks"].as_array().unwrap().len(), 6, "{d}");
+    assert!(!String::from_utf8_lossy(&out).contains(PW), "the password must not reach the evidence");
+    bd().args(["report", "-c"]).arg(&cfg).assert().stdout(contains("restored on dr-fresh-host"));
+
+    // A runner that cannot be reached is a failed drill on record.
+    let broken = std::fs::read_to_string(&cfg).unwrap().replace("command = [\"env\"", "command = [\"false\", \"env\"");
+    std::fs::write(&cfg, broken).unwrap();
+    bd().args(["run", "-c"]).arg(&cfg).assert().code(1).stdout(contains("FAIL files"));
+    assert_eq!(ledger_entries(&tmp.path().join("evidence/files")).len(), 3);
 }

@@ -31,6 +31,13 @@ command = "aws s3 cp \"$BACKDRILL_ANCHOR_FILE\" \"s3://acme-backdrill-anchors/$B
 # url = "https://timestamp.sigstore.dev/api/v1/timestamp"
 # cert_chain = "/etc/backdrill/tsa-chain.pem"   # pinned, leaf first
 
+# Scheduled clean-point watch (backdrill-cleanpoint.timer): who to tell when a
+# backup looks like it captured ransomware. Runs once per onset with
+# BACKDRILL_ASSET, BACKDRILL_ONSET, BACKDRILL_CLEAN_POINT, BACKDRILL_REPORT_FILE.
+# [cleanpoint]
+# alert_command = "/usr/local/bin/notify-oncall"
+# alert_timeout = "60s"
+
 [[asset]]
 name = "orders-db"
 owner = "payments-sre"
@@ -60,6 +67,13 @@ pick = ["latest", "random"]
 # Restore only these paths (faster, but such drills cannot claim the RTO).
 # include = ["/var/backups/orders"]
 
+# Restore and check on another host or a fresh container (the real DR case).
+# The password is resolved here and sent over the command's stdin.
+# [asset.drill.runner]
+# command = ["ssh", "-T", "-o", "BatchMode=yes", "backdrill@dr-host", "backdrill"]
+# env = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+# scratch_dir = "/srv/drill"
+
 # Defaults for `backdrill cleanpoint --asset orders-db` (ransomware clean point).
 # [asset.cleanpoint]
 # limit = 30
@@ -73,6 +87,14 @@ pick = ["latest", "random"]
 type = "canary"
 path = "/var/backups/orders/.canary"
 max_lag = "2h"
+
+# The backup job runs `backdrill manifest /var/backups/orders` right before
+# the backup. Every listed file must restore with the same SHA-256; a file
+# whose bytes changed while size and mtime did not is reported as corrupted.
+[[asset.check]]
+type = "manifest"
+path = "/var/backups/orders/.backdrill-manifest"
+# max_missing = 0
 
 [[asset.check]]
 type = "size"

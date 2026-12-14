@@ -1,0 +1,54 @@
+# Optional: scheduled ransomware watch, started by backdrill-cleanpoint.timer.
+#
+# `backdrill cleanpoint --record suspicious` compares the newest snapshots of
+# every asset. When it finds a suspicious change it keeps a signed report next
+# to the asset's evidence (shown in `backdrill report`), runs the policy's
+# [cleanpoint] alert_command once per onset, and exits 1 so this unit fails
+# and OnFailure= can alert as well. Metrics go to evidence.metrics_dir.
+#
+# Install:
+#   install -m 0644 backdrill-cleanpoint.service backdrill-cleanpoint.timer /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now backdrill-cleanpoint.timer
+
+[Unit]
+Description=backdrill clean-point watch (ransomware detection)
+Documentation=https://github.com/rootbid/fix-bt/blob/main/docs/install.md
+Wants=network-online.target
+After=network-online.target
+# Do not compete with a drill for the repository.
+After=backdrill.service
+#OnFailure=notify@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/backdrill cleanpoint --record suspicious -c /etc/backdrill/backdrill.toml
+EnvironmentFile=-/etc/backdrill/env
+# Root: reads the root-owned 0600 policy, key and ledger, and restores a few
+# sample files (with their ownership) into scratch.
+User=root
+UMask=0077
+TimeoutStartSec=1h
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+StateDirectory=backdrill
+StateDirectoryMode=0711
+# Signed reports land in <evidence.dir>/<asset>/cleanpoint/.
+ReadWritePaths=/var/lib/backdrill
+ReadWritePaths=-/var/lib/node_exporter/textfile_collector
+#ReadWritePaths=/srv/backdrill-scratch
+PrivateTmp=yes
+ProtectHome=read-only
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# The alert command usually needs the network (webhook, mail relay).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

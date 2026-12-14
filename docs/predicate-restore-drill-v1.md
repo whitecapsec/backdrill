@@ -51,6 +51,7 @@ one producer.
 | `totalMs` | restore + checks wall time |
 | `rtoMet` | `true`/`false` for full drills with an RTO, else `null` |
 | `passed` | restore ok, every check passed, RTO not missed |
+| `runner` | optional `{tool, version, host}`: present when restore and checks ran on a separate drill runner (`[asset.drill.runner]`), naming that host; absent when they ran on the signing host (`predicate.runner`). Restore and check times were measured there |
 
 ## Chain semantics and limits
 
