@@ -4,7 +4,7 @@
 
 [Unit]
 Description=Periodic backdrill clean-point watch
-Documentation=https://github.com/rootbid/fix-bt/blob/main/docs/install.md
+Documentation=https://github.com/rootbid/backdrill/blob/main/docs/install.md
 
 [Timer]
 OnCalendar=*-*-* 00/6:30:00

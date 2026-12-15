@@ -13,7 +13,7 @@
 
 [Unit]
 Description=backdrill compliance status check
-Documentation=https://github.com/rootbid/fix-bt/blob/main/docs/install.md
+Documentation=https://github.com/rootbid/backdrill/blob/main/docs/install.md
 # Do not report while a drill is running.
 After=backdrill.service
 #OnFailure=notify@%n.service
