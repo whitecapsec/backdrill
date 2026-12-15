@@ -41,12 +41,42 @@ engine, password and tools must come from somewhere else. The evidence names
 the host the data was restored on. See
 [the install guide](docs/install.md#9-restoring-on-a-fresh-host).
 
+## Demo videos
+
+Three short recordings of backdrill running against real repositories, with
+English captions burned in. Click a picture to open the video in GitHub's
+player. Each video has a matching subtitle file (`.en.srt`) in
+[examples/videos](examples/videos/).
+
+[![Restore drills and tamper-evident evidence](examples/videos/posters/01-restore-drills.jpg)](examples/videos/01-restore-drills.mp4)
+
+**1. Restore drills and tamper-evident evidence** (1:49). The policy and its
+checks, `doctor`, a drill that restores the latest and a random older snapshot,
+`status`, the Markdown audit report, and independent verification. The last
+part deletes the newest run and shows verification failing against the
+write-once anchor.
+
+[![Ransomware clean point](examples/videos/posters/02-ransomware-clean-point.jpg)](examples/videos/02-ransomware-clean-point.mp4)
+
+**2. Finding the clean point after ransomware** (1:31). Six nightly snapshots,
+one of them taken during an attack. `cleanpoint` finds the onset (the same ransom
+note in three folders, files renamed to `.locked`, readable text turned into
+random bytes), names the last clean snapshot, signs the finding, and drills
+that snapshot with `run --snapshot`.
+
+[![Transparency log and RFC 3161 timestamps](examples/videos/posters/03-transparency-log-timestamps.jpg)](examples/videos/03-transparency-log-timestamps.mp4)
+
+**3. Transparency log and trusted timestamps** (1:35). Each drill is anchored
+in a Rekor v2 log and timestamped by an RFC 3161 authority. Verification is
+offline, with the runner's public key, the log's key and the pinned TSA chain.
+Finally, a receipt is altered to backdate a run, and verification rejects it.
+
 ## Quick start
 
 Prebuilt static Linux binaries, systemd units and Kubernetes manifests: see
 [docs/install.md](docs/install.md). To see what the evidence looks like, read
 the [demo audit pack](examples/demo/) built from real drills. To watch it
-work, see the captioned [demo videos](examples/videos/).
+work, see the [demo videos](#demo-videos) below.
 
 From source:
 
