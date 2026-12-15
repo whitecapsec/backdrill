@@ -6,7 +6,7 @@
 
 [Unit]
 Description=Daily backdrill restore drill
-Documentation=https://github.com/rootbid/fix-bt/blob/main/docs/install.md
+Documentation=https://github.com/rootbid/backdrill/blob/main/docs/install.md
 
 [Timer]
 # After the nightly backups have finished; spread out so several hosts do not

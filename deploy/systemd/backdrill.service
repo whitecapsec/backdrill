@@ -12,7 +12,7 @@
 
 [Unit]
 Description=backdrill restore drill
-Documentation=https://github.com/rootbid/fix-bt/blob/main/docs/install.md
+Documentation=https://github.com/rootbid/backdrill/blob/main/docs/install.md
 Wants=network-online.target
 After=network-online.target
 # Optional: page someone when the drill itself fails (exit 1 = a drill failed,

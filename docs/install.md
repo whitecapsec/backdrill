@@ -22,11 +22,11 @@ TARGET="$(uname -m)-unknown-linux-musl"
 ```
 
 ```bash
-curl -fLO "https://github.com/rootbid/fix-bt/releases/download/${VERSION}/backdrill-${VERSION}-${TARGET}.tar.gz"
+curl -fLO "https://github.com/rootbid/backdrill/releases/download/${VERSION}/backdrill-${VERSION}-${TARGET}.tar.gz"
 ```
 
 ```bash
-curl -fLO "https://github.com/rootbid/fix-bt/releases/download/${VERSION}/SHA256SUMS"
+curl -fLO "https://github.com/rootbid/backdrill/releases/download/${VERSION}/SHA256SUMS"
 ```
 
 ```bash
