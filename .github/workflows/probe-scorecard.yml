@@ -1,0 +1,49 @@
+name: probe-scorecard
+# Temporary: runs the Scorecard CLI (all API checks) against this branch's
+# commit, because scorecard-action only runs on the default branch.
+on:
+  push:
+    branches: [security-hardening]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      security-events: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      issues: read
+    steps:
+      - name: Install scorecard 5.7.0
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o sc.tgz https://github.com/ossf/scorecard/releases/download/v5.7.0/scorecard_5.7.0_linux_amd64.tar.gz
+          echo "3b08ec0a8681806c3e744ec9210742a502c7d66f06f25523b70f7128738235d3  sc.tgz" | sha256sum -c -
+          tar xzf sc.tgz scorecard
+      - name: Run scorecard
+        env:
+          GITHUB_AUTH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          "$RUNNER_TEMP/scorecard" --repo="github.com/$REPO" --commit="$SHA" --format=json --show-details > scorecard.json || echo "exit $?"
+          python3 -c '
+          import json
+          d = json.load(open("scorecard.json"))
+          print("score", d.get("score"), "commit", d["repo"].get("commit"))
+          for c in d["checks"]:
+              print(f"{c[\"score\"]:>3} {c[\"name\"]:<24} {c[\"reason\"][:140]}")
+              for x in (c.get("details") or [])[:4]:
+                  print("      " + x[:200])
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: scorecard-probe
+          path: scorecard.json
+          if-no-files-found: ignore
