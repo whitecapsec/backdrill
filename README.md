@@ -193,6 +193,9 @@ cargo test
 
 The end-to-end tests run real `restic`, `borg`, `kopia` and Postgres 16 when
 installed and skip otherwise. Set `BACKDRILL_REQUIRE_ENGINES=1` to make a
-missing engine a failure instead (CI does this).
+missing engine a failure instead (CI does this). See
+[CONTRIBUTING.md](CONTRIBUTING.md) before sending a change,
+[CHANGELOG.md](CHANGELOG.md) for what changed in each release, and
+[SECURITY.md](SECURITY.md) to report a vulnerability privately.
 
 License: Apache-2.0.

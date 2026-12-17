@@ -1,17 +1,18 @@
 name: release
 
 # Push a tag `vX.Y.Z` (matching Cargo.toml's version) to build static Linux
-# binaries and publish a GitHub release. Run it by hand (workflow_dispatch)
-# for a dry run: everything is built, packaged and checksummed and kept as
-# workflow artifacts, but nothing is published.
+# binaries, CycloneDX SBOMs and SHA256SUMS, sign all of them with cosign
+# (keyless, GitHub OIDC) and publish a GitHub release. Run it by hand
+# (workflow_dispatch) for a dry run: everything is built, packaged and
+# checksummed and kept as workflow artifacts, but nothing is signed or
+# published.
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
@@ -23,6 +24,9 @@ env:
 jobs:
   meta:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # check out the code
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -78,6 +82,9 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read # check out the code
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.meta.outputs.version }}
@@ -97,9 +104,12 @@ jobs:
           AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
           git -c http.extraheader="$AUTH" -c protocol.version=2 fetch -q --depth=1 origin "$SHA"
           git checkout -q --detach FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      # rustup ships with the runner images; no third-party action needed.
+      - name: Install Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+          rustc --version
       # No build cache on purpose: release binaries are built from scratch so
       # a cache written by another workflow cannot influence them.
       - name: Install musl-tools
@@ -132,55 +142,168 @@ jobs:
           tar -C dist --sort=name --owner=0 --group=0 --numeric-owner \
             --mtime="@${epoch}" -cf - "$name" | gzip -n -9 > "dist/${name}.tar.gz"
           tar -tzvf "dist/${name}.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
           retention-days: 14
 
-  checksums:
-    needs: build
+  sbom:
+    needs: meta
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out the code
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      CYCLONEDX_VERSION: 0.5.10
+      # From the release's .sha256 file.
+      CYCLONEDX_SHA256: 2e4ef64a53c0a38d4b7d805c593b5f47ecd29821e98d81e484d03abaa0edb95f
     steps:
-      - uses: actions/download-artifact@v4
+      # Same manual SHA-256 checkout as above (and as ci.yml).
+      - name: Check out (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${REPO}.git"
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$AUTH" -c protocol.version=2 fetch -q --depth=1 origin "$SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Install Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Install cargo-cyclonedx
+        run: |
+          set -euo pipefail
+          name="cargo-cyclonedx-x86_64-unknown-linux-gnu"
+          curl -fsSL -o "$RUNNER_TEMP/$name.tar.xz" \
+            "https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-${CYCLONEDX_VERSION}/$name.tar.xz"
+          echo "${CYCLONEDX_SHA256}  $RUNNER_TEMP/$name.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$name.tar.xz" -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/$name/cargo-cyclonedx" "$HOME/.cargo/bin/cargo-cyclonedx"
+      - name: Generate SBOMs
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # Runtime dependencies as resolved from Cargo.lock for each target
+          # (build scripts and proc macros excluded: they are not shipped).
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            name="backdrill-${VERSION}-${target}"
+            cargo cyclonedx --format json --spec-version 1.5 --no-build-deps \
+              --target "$target" --override-filename "$name.cdx"
+            mv "$name.cdx.json" dist/
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sys.argv[1], len(d["components"]), "components")' "dist/$name.cdx.json"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          pattern: dist-*
+          name: sbom
+          path: dist/*.cdx.json
+          if-no-files-found: error
+          retention-days: 14
+
+  checksums:
+    needs: [build, sbom]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{dist-*,sbom}"
           path: dist
           merge-multiple: true
       - name: Write SHA256SUMS
         working-directory: dist
         run: |
           set -euo pipefail
-          sha256sum backdrill-*.tar.gz > SHA256SUMS
+          sha256sum backdrill-*.tar.gz backdrill-*.cdx.json > SHA256SUMS
           cat SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" -eq 2
-      - uses: actions/upload-artifact@v4
+          test "$(wc -l < SHA256SUMS)" -eq 4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: SHA256SUMS
           path: dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
 
-  release:
-    # Only a tag push publishes; workflow_dispatch stops after `checksums`.
+  sign:
+    # Keyless signing records the workflow identity (this repository, this
+    # workflow file, the tag) in a certificate and in the public Rekor log.
+    # Only a tag push signs; a dry run stops after `checksums`.
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [meta, checksums]
+    needs: checksums
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
-      contents: write
+      id-token: write # keyless signing: GitHub OIDC token for the Fulcio certificate
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: "{dist-*,sbom,SHA256SUMS}"
           path: dist
           merge-multiple: true
       - name: Verify checksums
         working-directory: dist
         run: sha256sum -c SHA256SUMS
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Sign with cosign (keyless)
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          for f in backdrill-*.tar.gz backdrill-*.cdx.json SHA256SUMS; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+          ls -l
+      - name: Verify the signatures
+        working-directory: dist
+        env:
+          IDENTITY: ${{ github.server_url }}/${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          # github.workflow_ref is "owner/repo/.github/workflows/release.yml@refs/tags/vX.Y.Z".
+          for f in backdrill-*.tar.gz backdrill-*.cdx.json SHA256SUMS; do
+            cosign verify-blob --bundle "$f.sigstore.json" \
+              --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signatures
+          path: dist/*.sigstore.json
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    # Only a tag push publishes.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [meta, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release and upload its assets
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          sigs=(./*.sigstore.json)
+          test "${#sigs[@]}" -eq 5
       - name: Create GitHub release
         working-directory: dist
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
@@ -192,4 +315,4 @@ jobs:
             --title "backdrill ${VERSION}" \
             --generate-notes \
             "${flags[@]}" \
-            backdrill-*.tar.gz SHA256SUMS
+            backdrill-*.tar.gz backdrill-*.cdx.json SHA256SUMS ./*.sigstore.json

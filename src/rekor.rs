@@ -149,7 +149,9 @@ pub fn artifact_bytes(anchor: &Anchor) -> Vec<u8> {
 }
 
 fn sign_ph(sk: &SigningKey, artifact: &[u8]) -> Signature {
-    sk.sign_prehashed(Sha512::new().chain_update(artifact), None).expect("no context, cannot fail")
+    // Ed25519ph needs ed25519-dalek's own SHA-512 (its digest generation).
+    use ed25519_dalek::ed25519::signature::digest::Digest as _;
+    sk.sign_prehashed(ed25519_dalek::Sha512::new().chain_update(artifact), None).expect("no context, cannot fail")
 }
 
 /// The log entry as Rekor canonicalizes it (protojson, then RFC 8785 JSON
@@ -339,7 +341,10 @@ pub fn verify_receipt(r: &Receipt, runner_keys: &[VerifyingKey], log: &LogKey) -
     let sig = Signature::from_slice(&sig_bytes).context("signature is not 64 bytes")?;
     let signer = runner_keys
         .iter()
-        .find(|k| k.verify_prehashed_strict(Sha512::new().chain_update(&artifact), None, &sig).is_ok())
+        .find(|k| {
+            use ed25519_dalek::ed25519::signature::digest::Digest as _;
+            k.verify_prehashed_strict(ed25519_dalek::Sha512::new().chain_update(&artifact), None, &sig).is_ok()
+        })
         .context("logged signature is not from a trusted runner key")?;
     let digest = Sha512::digest(&artifact);
     let leaf = leaf_hash(&canonical_body(&digest, &sig_bytes, &spki_der(signer)));
@@ -596,7 +601,7 @@ pub(crate) mod tests {
 
     impl FakeLog {
         pub fn new() -> Self {
-            FakeLog { key: SigningKey::generate(&mut rand::rngs::OsRng), origin: "rekor-test".into(), bodies: vec![] }
+            FakeLog { key: crate::attest::generate_key(), origin: "rekor-test".into(), bodies: vec![] }
         }
 
         pub fn log_key(&self) -> LogKey {
@@ -732,7 +737,7 @@ pub(crate) mod tests {
         let tsa = std::sync::Arc::new(TestTsa::new(false, true));
         let trust = tsa.trust();
         let mut fake = FakeLog::new();
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = crate::attest::generate_key();
 
         // Stamp over HTTP like a real run: the TSA answers with openssl.
         let mut stamped = Vec::new();
@@ -784,7 +789,7 @@ pub(crate) mod tests {
     #[test]
     fn publish_over_http_and_reject_bad_logs() {
         let d = tempfile::tempdir().unwrap();
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = crate::attest::generate_key();
 
         // An honest log: the receipt verifies and is written next to the entry.
         let log = std::sync::Arc::new(std::sync::Mutex::new(FakeLog::new()));
@@ -832,7 +837,7 @@ pub(crate) mod tests {
     #[test]
     fn receipts_verify_and_tampering_is_caught() {
         let mut log = FakeLog::new();
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = crate::attest::generate_key();
         let vk = sk.verifying_key();
         let mut receipts = vec![];
         for seq in 1..=5 {
@@ -859,7 +864,7 @@ pub(crate) mod tests {
         assert!(verify_receipt(&t, &[vk], &log.log_key()).unwrap_err().to_string().contains("differs"));
 
         // Untrusted runner key, wrong log key, wrong origin.
-        let other = SigningKey::generate(&mut rand::rngs::OsRng).verifying_key();
+        let other = crate::attest::generate_key().verifying_key();
         assert!(verify_receipt(r, &[other], &log.log_key()).is_err());
         let mut lk = log.log_key();
         lk.key = other;
@@ -912,7 +917,7 @@ pub(crate) mod tests {
             tsa: None,
         };
         let log = LogKey::load(&cfg).unwrap();
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = crate::attest::generate_key();
         let r1 = publish(&cfg, &log, &anchor(1), &sk).unwrap();
         let r2 = publish(&cfg, &log, &anchor(2), &sk).unwrap();
         let (v1, v2) = (
@@ -931,7 +936,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pem_and_urls() {
-        let vk = SigningKey::generate(&mut rand::rngs::OsRng).verifying_key();
+        let vk = crate::attest::generate_key().verifying_key();
         let pem = format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n", B64.encode(spki_der(&vk)));
         assert_eq!(parse_ed25519_pem(&pem).unwrap(), vk);
         assert!(parse_ed25519_pem("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----").is_err());

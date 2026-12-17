@@ -13,6 +13,15 @@ use sha2::{Digest, Sha256};
 
 pub const STATEMENT_TYPE: &str = "https://in-toto.io/Statement/v1";
 pub const PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
+/// A new Ed25519 signing key from 32 bytes of OS randomness (what
+/// `SigningKey::generate` did before ed25519-dalek 3).
+pub fn generate_key() -> SigningKey {
+    use rand::RngCore;
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(seed.as_mut());
+    SigningKey::from_bytes(&seed)
+}
+
 pub const PREDICATE_TYPE: &str = "https://github.com/rootbid/fix-bt/blob/main/docs/predicate-restore-drill-v1.md";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,7 +98,7 @@ pub fn digest_bytes(b: &[u8]) -> String {
 // ---- key files -------------------------------------------------------------
 
 pub fn generate_keypair(secret_path: &Path) -> Result<VerifyingKey> {
-    let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+    let sk = crate::attest::generate_key();
     write_private(secret_path, B64.encode(sk.to_bytes()).as_bytes())?;
     let pub_path = secret_path.with_extension("pub");
     std::fs::write(&pub_path, B64.encode(sk.verifying_key().as_bytes()) + "\n")
@@ -136,8 +145,8 @@ mod tests {
 
     #[test]
     fn sign_verify_roundtrip_and_tamper() {
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
-        let other = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = crate::attest::generate_key();
+        let other = crate::attest::generate_key();
         let env = sign(br#"{"a":1}"#, &sk);
         assert_eq!(verify(&env, &[sk.verifying_key()]).unwrap(), br#"{"a":1}"#);
         assert!(verify(&env, &[other.verifying_key()]).is_err());

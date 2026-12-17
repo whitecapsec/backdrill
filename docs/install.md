@@ -14,7 +14,7 @@ run backdrill as root.
 Pick the release and your architecture (`x86_64` or `aarch64`):
 
 ```bash
-VERSION=v0.1.0
+VERSION=v0.5.0   # the release you want, e.g. the latest
 ```
 
 ```bash
@@ -32,6 +32,31 @@ curl -fLO "https://github.com/rootbid/backdrill/releases/download/${VERSION}/SHA
 ```bash
 sha256sum --ignore-missing -c SHA256SUMS
 ```
+
+**Check the signature** (releases after v0.4.0). The release workflow signs
+`SHA256SUMS`, each archive and each SBOM with
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
+keyless signing: the certificate says which workflow, repository and tag
+produced the file, and the signature is logged in Sigstore's public
+transparency log. Verifying `SHA256SUMS` covers everything it lists:
+
+```bash
+curl -fLO "https://github.com/rootbid/backdrill/releases/download/${VERSION}/SHA256SUMS.sigstore.json"
+```
+
+```bash
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/rootbid/backdrill/.github/workflows/release.yml@refs/tags/${VERSION}" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+It prints `Verified OK`. Anything else means the file was not produced by
+this repository's release workflow for that tag: do not install it.
+
+Each release also has a CycloneDX SBOM per architecture,
+`backdrill-${VERSION}-${TARGET}.cdx.json`: every crate compiled into the
+binary, with versions, licenses and checksums from `Cargo.lock`. Feed it to
+your vulnerability scanner (`grype sbom:...`, `trivy sbom ...`, Dependency-Track).
 
 ```bash
 tar -xzf "backdrill-${VERSION}-${TARGET}.tar.gz"
