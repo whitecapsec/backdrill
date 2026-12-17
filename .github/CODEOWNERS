@@ -1,0 +1,6 @@
+# Changes here need the maintainer's review: they decide what CI runs, what a
+# release contains and what gets signed.
+*                       @rootbid
+/.github/               @rootbid
+/deny.toml              @rootbid
+/Cargo.lock             @rootbid

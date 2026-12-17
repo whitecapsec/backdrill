@@ -2,12 +2,21 @@ name: codeql
 
 on:
   push:
-    branches: [main, security-hardening]
+    branches: [main]
   pull_request:
   schedule:
     - cron: "27 4 * * 1"
 
 permissions: {}
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Uploading results needs code scanning, which this private repository on a
+# personal account does not have. Until it does (e.g. once the repository is
+# public), the SARIF is kept as an artifact and summarised in the run.
+# Then set the repository variable CODE_SCANNING_UPLOAD=true.
 
 jobs:
   analyze:
@@ -15,9 +24,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: read
-      actions: read
-      security-events: write
+      contents: read # check out the code
+      actions: read # CodeQL reads workflow run metadata
+      security-events: write # upload results to code scanning
     strategy:
       fail-fast: false
       matrix:
@@ -45,6 +54,24 @@ jobs:
         with:
           category: /language:${{ matrix.language }}
           output: sarif-results
+          upload: ${{ vars.CODE_SCANNING_UPLOAD == 'true' && 'always' || 'never' }}
+      - name: Summarise results
+        if: always()
+        run: |
+          shopt -s nullglob
+          for f in sarif-results/*.sarif; do
+            python3 - "$f" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          run = json.load(open(sys.argv[1]))["runs"][0]
+          results = run.get("results", [])
+          print(f"### CodeQL {sys.argv[1]}: {len(results)} result(s)\n")
+          for r in results:
+              loc = r["locations"][0]["physicalLocation"]
+              line = loc.get("region", {}).get("startLine", "?")
+              msg = r["message"]["text"].splitlines()[0]
+              print(f"- `{r['ruleId']}` {loc['artifactLocation']['uri']}:{line}: {msg}")
+          PY
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
