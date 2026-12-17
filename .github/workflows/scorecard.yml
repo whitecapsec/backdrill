@@ -53,6 +53,7 @@ jobs:
           GITHUB_AUTH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
+          ENABLE_SARIF: "1" # SARIF output is still gated behind this flag
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/scorecard" --repo="github.com/${REPO}" --commit="$SHA" \
