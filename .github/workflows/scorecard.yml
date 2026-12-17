@@ -6,6 +6,7 @@ on:
   schedule:
     - cron: "41 5 * * 1"
   branch_protection_rule:
+  workflow_dispatch:
 
 permissions: {}
 
@@ -20,7 +21,14 @@ jobs:
     permissions:
       contents: read # check out the code; read repository settings via the API
       actions: read # Scorecard reads workflow runs
-      security-events: write # upload results to code scanning
+      # Scorecard's Code-Review and similar checks query commits and PRs over
+      # GraphQL; without these the installation token gets "Resource not
+      # accessible by integration".
+      pull-requests: read
+      checks: read
+      statuses: read
+      issues: read
+      security-events: write # upload results to code scanning (when enabled)
     steps:
       # SHA-256 repository: see ci.yml.
       - name: Check out (SHA-256 repository)
