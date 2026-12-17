@@ -46,7 +46,7 @@ the host the data was restored on. See
 Prebuilt static Linux binaries, systemd units and Kubernetes manifests: see
 [docs/install.md](docs/install.md). To see what the evidence looks like, read
 the [demo audit pack](examples/demo/) built from real drills. To watch it
-work, see the [demo videos](#demo-videos) below.
+work, see the captioned [demo videos](examples/videos/).
 
 From source:
 
