@@ -1,0 +1,48 @@
+# cargo-deny: run `cargo deny check` (CI does, on every PR).
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# Only what backdrill ships and develops on: Linux.
+targets = [
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+]
+
+[advisories]
+# Vulnerabilities always fail. Unmaintained crates fail too, unless they are
+# listed here with the reason they are accepted for now.
+unmaintained = "all"
+yanked = "deny"
+ignore = [
+  # chrono is used for timestamps throughout (evidence, policies, reports).
+  # No vulnerability; it no longer gets fixes. Plan: migrate to jiff.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no vulnerability; migration to jiff planned" },
+  # humantime parses durations in policies ("26h", "7d"); same plan.
+  { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained, no vulnerability; migration to jiff planned" },
+]
+
+[licenses]
+# Permissive licenses compatible with Apache-2.0 and with shipping a
+# statically linked binary.
+allow = [
+  "Apache-2.0",
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Two versions of a crate are tolerated (the ecosystem is mid-migration on
+# digest/sha2 and base64) but reported.
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

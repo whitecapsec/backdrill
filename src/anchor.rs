@@ -231,7 +231,7 @@ mod tests {
     fn ledger_with(n: usize) -> (tempfile::TempDir, Ledger, SigningKey) {
         let d = tempfile::tempdir().unwrap();
         let l = Ledger::new(d.path().join("ev"));
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = crate::attest::generate_key();
         for _ in 0..n {
             let lock = l.lock("db").unwrap();
             let link = l.next_link(&lock).unwrap();

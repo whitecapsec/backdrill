@@ -431,7 +431,7 @@ path = "/f"
     fn scratch_is_private_and_cleaned_and_verdict_passes() {
         let d = tempfile::tempdir().unwrap();
         let p = policy(d.path());
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = crate::attest::generate_key();
         let fake = Fake { seen_mode: 0.into(), fail_restore: false, age_hours: 0 };
         let out = run_with_backend(&p, &p.assets[0], &sk, &fake, None).unwrap();
         assert_eq!(fake.seen_mode.get(), 0o700);
@@ -444,7 +444,7 @@ path = "/f"
     fn pinned_runs_drill_one_snapshot_and_leave_compliance_alone() {
         let d = tempfile::tempdir().unwrap();
         let p = policy(d.path());
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = crate::attest::generate_key();
         let ok = Fake { seen_mode: 0.into(), fail_restore: false, age_hours: 0 };
         run_with_backend(&p, &p.assets[0], &sk, &ok, None).unwrap();
 
@@ -476,7 +476,7 @@ path = "/f"
     fn restore_error_is_recorded_as_failure() {
         let d = tempfile::tempdir().unwrap();
         let p = policy(d.path());
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = crate::attest::generate_key();
         let fake = Fake { seen_mode: 0.into(), fail_restore: true, age_hours: 0 };
         let out = run_with_backend(&p, &p.assets[0], &sk, &fake, None).unwrap();
         let pr = &out.statement.predicate;
@@ -488,7 +488,7 @@ path = "/f"
     fn future_dated_snapshot_fails_rpo() {
         let d = tempfile::tempdir().unwrap();
         let p = policy(d.path());
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = crate::attest::generate_key();
         let fake = Fake { seen_mode: 0.into(), fail_restore: false, age_hours: -48 };
         let pr = run_with_backend(&p, &p.assets[0], &sk, &fake, None).unwrap().statement.predicate;
         assert_eq!(pr.verdict, Verdict::Fail);
@@ -500,7 +500,7 @@ path = "/f"
     fn random_pick_is_rederivable_from_evidence() {
         let d = tempfile::tempdir().unwrap();
         let p = policy(d.path());
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = crate::attest::generate_key();
         let fake = Fake { seen_mode: 0.into(), fail_restore: false, age_hours: 0 };
         for _ in 0..2 {
             let pr = run_with_backend(&p, &p.assets[0], &sk, &fake, None).unwrap().statement.predicate;

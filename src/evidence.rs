@@ -392,7 +392,7 @@ pub(crate) mod tests {
     fn chain_detects_deleted_run() {
         let d = tempfile::tempdir().unwrap();
         let l = Ledger::new(d.path());
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = crate::attest::generate_key();
         let mut paths = vec![];
         for _ in 0..3 {
             let lock = l.lock("db").unwrap();
@@ -419,8 +419,8 @@ pub(crate) mod tests {
     fn rejects_foreign_key() {
         let d = tempfile::tempdir().unwrap();
         let l = Ledger::new(d.path());
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
-        let other = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = crate::attest::generate_key();
+        let other = crate::attest::generate_key();
         let lock = l.lock("db").unwrap();
         l.append(&lock, &statement("db", l.next_link(&lock).unwrap(), Verdict::Pass, Utc::now()), &sk).unwrap();
         assert!(l.verify("db", &[other.verifying_key()]).is_err());
