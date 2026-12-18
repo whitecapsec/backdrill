@@ -42,7 +42,7 @@ tempfile = "3"
 toml = "1.2"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json"] }
 wait-timeout = "0.2"
-walkdir = "2"
+walkdir = "3"
 x509-cert = "0.2"
 x509-tsp = "0.1"
 zeroize = "1"
