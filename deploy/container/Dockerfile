@@ -12,10 +12,8 @@
 # runuser): run that variant with `--user 0` / runAsUser: 0, see
 # deploy/kubernetes/cronjob-postgres.yaml.
 
-ARG RUST_VERSION=1
-ARG DEBIAN_SUITE=bookworm
-
-FROM rust:${RUST_VERSION}-${DEBIAN_SUITE} AS builder
+# Base images are pinned by digest; Dependabot proposes updates.
+FROM rust:1-bookworm@sha256:348bbd81d9ca743b08e1093f830fb4c0460cedbf34e99689bb8f68872a33efd8 AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -27,7 +25,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && install -m 0755 target/release/backdrill /usr/local/bin/backdrill \
     && /usr/local/bin/backdrill --version
 
-FROM debian:${DEBIAN_SUITE}-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG WITH_POSTGRES=false
 ARG PG_MAJOR=17
 
