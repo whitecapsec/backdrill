@@ -343,7 +343,7 @@ pub fn check_statement(st: &DrillStatement) -> Result<()> {
     if st.type_ != attest::STATEMENT_TYPE {
         bail!("unexpected statement _type {:?}", st.type_);
     }
-    if st.predicate_type != attest::PREDICATE_TYPE {
+    if !attest::is_restore_drill_type(&st.predicate_type) {
         bail!("unexpected predicateType {:?}", st.predicate_type);
     }
     if st.subject.is_empty() {

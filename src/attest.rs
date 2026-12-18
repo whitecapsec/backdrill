@@ -22,7 +22,18 @@ pub fn generate_key() -> SigningKey {
     SigningKey::from_bytes(&seed)
 }
 
-pub const PREDICATE_TYPE: &str = "https://github.com/rootbid/fix-bt/blob/main/docs/predicate-restore-drill-v1.md";
+/// in-toto predicate type of a signed restore-drill statement. New statements use it.
+pub const PREDICATE_TYPE: &str = "https://whitecapsec.com/attestations/restore-drill/v1";
+
+/// Earlier names of the same predicate, still accepted when verifying so that
+/// evidence written before the move to whitecapsec.com keeps verifying.
+pub const LEGACY_PREDICATE_TYPES: &[&str] =
+    &["https://github.com/rootbid/fix-bt/blob/main/docs/predicate-restore-drill-v1.md"];
+
+/// Whether `t` names the restore-drill predicate, current or legacy.
+pub fn is_restore_drill_type(t: &str) -> bool {
+    t == PREDICATE_TYPE || LEGACY_PREDICATE_TYPES.contains(&t)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Statement<P> {
@@ -172,5 +183,20 @@ mod tests {
         assert_eq!(load_signing_key(&p).unwrap().verifying_key(), vk);
         assert_eq!(load_verifying_key(&p.with_extension("pub")).unwrap(), vk);
         assert!(generate_keypair(&p).is_err());
+    }
+}
+
+#[cfg(test)]
+mod type_name_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_current_and_legacy_restore_drill_types() {
+        assert!(is_restore_drill_type(PREDICATE_TYPE));
+        for t in LEGACY_PREDICATE_TYPES {
+            assert!(is_restore_drill_type(t));
+        }
+        assert!(!is_restore_drill_type("https://example.com/other/v1"));
+        assert!(PREDICATE_TYPE.starts_with("https://whitecapsec.com/attestations/"));
     }
 }

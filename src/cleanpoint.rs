@@ -31,7 +31,16 @@ use crate::checks::entropy;
 use crate::evidence::{BackendInfo, Runner};
 
 /// in-toto predicate type of a signed clean-point report.
-pub const PREDICATE_TYPE: &str = "https://github.com/rootbid/fix-bt/blob/main/docs/predicate-clean-point-v1.md";
+pub const PREDICATE_TYPE: &str = "https://whitecapsec.com/attestations/clean-point/v1";
+
+/// Earlier names of the same predicate, still accepted when verifying.
+pub const LEGACY_PREDICATE_TYPES: &[&str] =
+    &["https://github.com/rootbid/fix-bt/blob/main/docs/predicate-clean-point-v1.md"];
+
+/// Whether `t` names the clean-point predicate, current or legacy.
+pub fn is_clean_point_type(t: &str) -> bool {
+    t == PREDICATE_TYPE || LEGACY_PREDICATE_TYPES.contains(&t)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -803,7 +812,7 @@ pub fn parse_statement(payload: &[u8]) -> Result<CleanPointStatement> {
     if st.type_ != attest::STATEMENT_TYPE {
         bail!("unexpected statement _type {:?}", st.type_);
     }
-    if st.predicate_type != PREDICATE_TYPE {
+    if !is_clean_point_type(&st.predicate_type) {
         bail!("unexpected predicateType {:?}", st.predicate_type);
     }
     if st.subject.is_empty() {
@@ -1151,5 +1160,19 @@ mod tests {
         assert!(!looks_like_note("README.md"));
         assert_eq!(median(vec![3.0, 1.0, 2.0]), 2.0);
         assert_eq!(median(vec![4.0, 1.0, 2.0, 3.0]), 2.5);
+    }
+}
+
+#[cfg(test)]
+mod type_name_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_current_and_legacy_clean_point_types() {
+        assert!(is_clean_point_type(PREDICATE_TYPE));
+        for t in LEGACY_PREDICATE_TYPES {
+            assert!(is_clean_point_type(t));
+        }
+        assert!(!is_clean_point_type(crate::attest::PREDICATE_TYPE));
     }
 }
