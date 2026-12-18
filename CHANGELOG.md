@@ -9,6 +9,8 @@ verifying.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-18
+
 ### Added
 
 - `backdrill manifest DIR` and the `manifest` check: per-file SHA-256 digests
@@ -103,7 +105,8 @@ First version (untagged): restore drills for restic with canary, size,
 entropy, SHA-256, Postgres and command checks; Ed25519-signed, hash-chained
 in-toto evidence; `status`, `report` and `verify`.
 
-[Unreleased]: https://github.com/rootbid/backdrill/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/rootbid/backdrill/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/rootbid/backdrill/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/rootbid/backdrill/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/rootbid/backdrill/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rootbid/backdrill/releases/tag/v0.2.0
