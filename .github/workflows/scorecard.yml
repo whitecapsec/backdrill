@@ -4,7 +4,8 @@ name: scorecard
 # branch and, with this repository's GitHub App token, cannot run its GraphQL
 # checks ("Resource not accessible by integration"). The Scorecard CLI has
 # neither limit and handles the SHA-256 repository, so we run it directly,
-# pinned by SHA-256.
+# pinned by SHA-256. Results go to the run summary and an artifact; uploading
+# SARIF to code scanning is not available for this private repository.
 
 on:
   push:
@@ -34,7 +35,6 @@ jobs:
       checks: read
       statuses: read
       issues: read
-      security-events: write # upload results to code scanning (when enabled)
     env:
       SCORECARD_VERSION: 5.7.0
       # From the release's sha256.sum.
@@ -53,11 +53,8 @@ jobs:
           GITHUB_AUTH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
-          ENABLE_SARIF: "1" # SARIF output is still gated behind this flag
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/scorecard" --repo="github.com/${REPO}" --commit="$SHA" \
-            --format=sarif --show-details > scorecard.sarif
           "$RUNNER_TEMP/scorecard" --repo="github.com/${REPO}" --commit="$SHA" \
             --format=json --show-details > scorecard.json
       - name: Summarise
@@ -77,14 +74,6 @@ jobs:
         if: always()
         with:
           name: scorecard
-          path: |
-            scorecard.sarif
-            scorecard.json
+          path: scorecard.json
           if-no-files-found: ignore
           retention-days: 14
-      # Needs code scanning, unavailable for this private repository: see
-      # codeql.yml. Set the CODE_SCANNING_UPLOAD variable to turn it on.
-      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-        if: vars.CODE_SCANNING_UPLOAD == 'true'
-        with:
-          sarif_file: scorecard.sarif
