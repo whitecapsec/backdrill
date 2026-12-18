@@ -1,6 +1,10 @@
 # Clean-point report predicate, v1
 
-`predicateType`: `https://github.com/rootbid/fix-bt/blob/main/docs/predicate-clean-point-v1.md`
+`predicateType`: `https://whitecapsec.com/attestations/clean-point/v1`
+
+Statements written before backdrill 0.5 use the earlier identifier
+`https://github.com/rootbid/fix-bt/blob/main/docs/predicate-clean-point-v1.md`.
+It names the same predicate, and verifiers accept both.
 
 `backdrill cleanpoint --sign FILE` writes a DSSE envelope (payload type
 `application/vnd.in-toto+json`, Ed25519 signature by the policy's signing

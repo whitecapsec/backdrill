@@ -1,6 +1,10 @@
 # Restore-drill predicate, v1
 
-`predicateType`: `https://github.com/rootbid/fix-bt/blob/main/docs/predicate-restore-drill-v1.md`
+`predicateType`: `https://whitecapsec.com/attestations/restore-drill/v1`
+
+Statements written before backdrill 0.5 use the earlier identifier
+`https://github.com/rootbid/fix-bt/blob/main/docs/predicate-restore-drill-v1.md`.
+It names the same predicate, and verifiers accept both.
 
 An open, machine-verifiable record that **a specific backup snapshot was
 restored and checked, at a specific time, with a specific outcome**. Any tool

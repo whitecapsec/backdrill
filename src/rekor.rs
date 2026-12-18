@@ -33,7 +33,9 @@ use crate::anchor::Anchor;
 use crate::policy::{is_safe_name, RekorConfig};
 
 /// Identifies the receipt file format.
-pub const RECEIPT_TYPE: &str = "https://github.com/rootbid/fix-bt/rekor-receipt/v1";
+pub const RECEIPT_TYPE: &str = "https://whitecapsec.com/attestations/rekor-receipt/v1";
+/// Earlier names of the receipt format, still accepted when verifying.
+pub const LEGACY_RECEIPT_TYPES: &[&str] = &["https://github.com/rootbid/fix-bt/rekor-receipt/v1"];
 /// Receipt files sit next to the ledger entry they anchor.
 pub const RECEIPT_SUFFIX: &str = ".rekor.json";
 
@@ -316,7 +318,11 @@ struct BodySignature {
 /// Verify a receipt offline. `runner_keys` are the trusted evidence keys;
 /// the logged signature must come from one of them.
 pub fn verify_receipt(r: &Receipt, runner_keys: &[VerifyingKey], log: &LogKey) -> Result<Verified> {
-    ensure!(r.type_ == RECEIPT_TYPE, "not a backdrill Rekor receipt ({:?})", r.type_);
+    ensure!(
+        r.type_ == RECEIPT_TYPE || LEGACY_RECEIPT_TYPES.contains(&r.type_.as_str()),
+        "not a backdrill Rekor receipt ({:?})",
+        r.type_
+    );
     let artifact = B64.decode(&r.artifact).context("receipt artifact is not base64")?;
     let anchor: Anchor = serde_json::from_slice(&artifact).context("receipt artifact is not an anchor")?;
     ensure!(anchor == r.anchor, "receipt's readable anchor differs from its logged artifact");

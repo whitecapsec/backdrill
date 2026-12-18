@@ -33,9 +33,13 @@ verifying.
 
 ### Changed
 
-- Repository renamed from `rootbid/fix-bt` to `rootbid/backdrill`. The
-  `predicateType` and Rekor receipt identifiers keep the old URL so existing
-  evidence keeps verifying.
+- Repository renamed from `rootbid/fix-bt` to `rootbid/backdrill`.
+- New evidence uses stable identifiers on whitecapsec.com:
+  `https://whitecapsec.com/attestations/restore-drill/v1`,
+  `https://whitecapsec.com/attestations/clean-point/v1` and
+  `https://whitecapsec.com/attestations/rekor-receipt/v1`. The earlier
+  `github.com/rootbid/fix-bt/...` identifiers name the same formats and are
+  still accepted, so existing evidence keeps verifying.
 - Every GitHub Action and the container base images are pinned (commit SHA / digest).
 - The OpenSSF Scorecard workflow runs the pinned CLI instead of scorecard-action (which only runs on the default branch and fails with this repository's token).
 

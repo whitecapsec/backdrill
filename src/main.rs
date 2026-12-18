@@ -283,7 +283,7 @@ fn real_main() -> Result<ExitCode> {
             for f in &files {
                 let res = evidence::read_envelope(f).and_then(|env| attest::verify(&env, &keys)).and_then(|payload| {
                     let kind: serde_json::Value = serde_json::from_slice(&payload)?;
-                    if kind["predicateType"] == backdrill::cleanpoint::PREDICATE_TYPE {
+                    if kind["predicateType"].as_str().is_some_and(backdrill::cleanpoint::is_clean_point_type) {
                         let st = backdrill::cleanpoint::parse_statement(&payload)?;
                         let r = &st.predicate.report;
                         let short = |s: &Option<backdrill::cleanpoint::SnapRef>| {
