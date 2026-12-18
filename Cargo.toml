@@ -27,7 +27,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 clap = { version = "4", features = ["derive"] }
 cmpv2 = "0.2"
 cms = "0.2"
-der = "0.7"
+der = "0.8"
 ed25519-dalek = { version = "3", features = ["digest"] }
 hex = "0.4"
 humantime = "2"
