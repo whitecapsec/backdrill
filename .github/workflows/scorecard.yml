@@ -1,16 +1,24 @@
 name: scorecard
 
+# OpenSSF Scorecard. The official scorecard-action only runs on the default
+# branch and, with this repository's GitHub App token, cannot run its GraphQL
+# checks ("Resource not accessible by integration"). The Scorecard CLI has
+# neither limit and handles the SHA-256 repository, so we run it directly,
+# pinned by SHA-256. Results go to the run summary and an artifact; uploading
+# SARIF to code scanning is not available for this private repository.
+
 on:
   push:
     branches: [main]
   schedule:
     - cron: "41 5 * * 1"
   branch_protection_rule:
+  workflow_dispatch:
 
 permissions: {}
 
 concurrency:
-  group: scorecard
+  group: scorecard-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -18,38 +26,54 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      contents: read # check out the code; read repository settings via the API
+      contents: read # read repository contents and settings via the API
       actions: read # Scorecard reads workflow runs
-      security-events: write # upload results to code scanning
+      # The Code-Review and similar checks query commits and PRs over GraphQL;
+      # without these the installation token gets "Resource not accessible by
+      # integration".
+      pull-requests: read
+      checks: read
+      statuses: read
+      issues: read
+    env:
+      SCORECARD_VERSION: 5.7.0
+      # From the release's sha256.sum.
+      SCORECARD_SHA256: 3b08ec0a8681806c3e744ec9210742a502c7d66f06f25523b70f7128738235d3
     steps:
-      # SHA-256 repository: see ci.yml.
-      - name: Check out (SHA-256 repository)
-        env:
-          TOKEN: ${{ github.token }}
-          SHA: ${{ github.sha }}
-          REPO: ${{ github.repository }}
+      - name: Install scorecard
         run: |
-          git init -q --object-format=sha256 .
-          git remote add origin "https://github.com/${REPO}.git"
-          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-          git -c http.extraheader="$AUTH" -c protocol.version=2 fetch -q --depth=1 origin "$SHA"
-          git checkout -q --detach FETCH_HEAD
-      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
-        with:
-          results_file: scorecard.sarif
-          results_format: sarif
-          # Private repository: results cannot be published to the
-          # OpenSSF API. Turn on (with id-token: write) once public.
-          publish_results: false
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o sc.tgz \
+            "https://github.com/ossf/scorecard/releases/download/v${SCORECARD_VERSION}/scorecard_${SCORECARD_VERSION}_linux_amd64.tar.gz"
+          echo "${SCORECARD_SHA256}  sc.tgz" | sha256sum -c -
+          tar -xzf sc.tgz scorecard
+      - name: Run scorecard
+        env:
+          GITHUB_AUTH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/scorecard" --repo="github.com/${REPO}" --commit="$SHA" \
+            --format=json --show-details > scorecard.json
+      - name: Summarise
+        if: always()
+        run: |
+          test -s scorecard.json || exit 0
+          python3 - scorecard.json >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          print(f"### OpenSSF Scorecard: {d.get('score')}/10\n")
+          print("| Score | Check | Reason |")
+          print("| --- | --- | --- |")
+          for c in sorted(d["checks"], key=lambda c: (c["score"] if c["score"] is not None else -1)):
+              print(f"| {c['score']} | {c['name']} | {c['reason'][:90]} |")
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: scorecard
-          path: scorecard.sarif
+          path: scorecard.json
           if-no-files-found: ignore
           retention-days: 14
-      # Needs code scanning: see codeql.yml.
-      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-        if: vars.CODE_SCANNING_UPLOAD == 'true'
-        with:
-          sarif_file: scorecard.sarif

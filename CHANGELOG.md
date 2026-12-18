@@ -36,7 +36,8 @@ verifying.
 - Repository renamed from `rootbid/fix-bt` to `rootbid/backdrill`. The
   `predicateType` and Rekor receipt identifiers keep the old URL so existing
   evidence keeps verifying.
-- Every GitHub Action is pinned to a commit SHA.
+- Every GitHub Action and the container base images are pinned (commit SHA / digest).
+- The OpenSSF Scorecard workflow runs the pinned CLI instead of scorecard-action (which only runs on the default branch and fails with this repository's token).
 
 ### Security
 
