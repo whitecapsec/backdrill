@@ -5,7 +5,9 @@ name: release
 # (keyless, GitHub OIDC) and publish a GitHub release. Run it by hand
 # (workflow_dispatch) for a dry run: everything is built, packaged and
 # checksummed and kept as workflow artifacts, but nothing is signed or
-# published.
+# published. Stable tags (no `-rc.1` suffix) are also published to crates.io,
+# last, after everything else succeeded: a crates.io version can be yanked
+# but never deleted.
 
 on:
   push:
@@ -316,3 +318,41 @@ jobs:
             --generate-notes \
             "${flags[@]}" \
             backdrill-*.tar.gz backdrill-*.cdx.json SHA256SUMS ./*.sigstore.json
+
+  publish-crate:
+    # Irreversible, so: tag pushes only, stable versions only (a pre-release
+    # such as v0.5.0-rc.1 stays on GitHub), after the signed release exists,
+    # and behind the `crates-io` environment, whose required reviewers (set in
+    # the repository settings) approve each publish.
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: crates-io
+    permissions:
+      contents: read # check out the code
+      id-token: write # crates.io trusted publishing: exchange the OIDC token for a short-lived API token
+    steps:
+      # Same manual SHA-256 checkout as above (and as ci.yml).
+      - name: Check out (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${REPO}.git"
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$AUTH" -c protocol.version=2 fetch -q --depth=1 origin "$SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Install Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Get a crates.io token (trusted publishing)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked

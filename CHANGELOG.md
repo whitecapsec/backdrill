@@ -28,6 +28,8 @@ verifying.
 - `SECURITY.md`, `CONTRIBUTING.md` and this changelog.
 - Releases are signed with cosign (keyless, GitHub OIDC) and ship a
   CycloneDX SBOM per target. See [docs/install.md](docs/install.md).
+- Published to crates.io (`cargo install backdrill --locked`), by trusted
+  publishing from the release workflow, after the signed GitHub release.
 - CI: CodeQL, OpenSSF Scorecard, cargo-deny (advisories, licenses, sources),
   zizmor (workflow security), and Dependabot for Cargo and GitHub Actions.
 

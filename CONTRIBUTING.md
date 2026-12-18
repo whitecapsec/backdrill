@@ -96,7 +96,15 @@ changed and why, and how you tested it.
 
 Maintainers release by bumping the version in `Cargo.toml`, moving the
 `[Unreleased]` changelog entries under the new version, merging, and pushing
-a `vX.Y.Z` tag. The release workflow builds, signs and publishes everything.
+a `vX.Y.Z` tag. The release workflow builds, signs and publishes the GitHub
+release. For a stable tag it then publishes the crate to crates.io, once a
+reviewer approves the `crates-io` environment.
+
+Try a release with a pre-release tag first (`vX.Y.Z-rc.1`, with the same
+version in `Cargo.toml`): it is built, signed and published to GitHub as a
+pre-release, but never to crates.io, which cannot take a version back (it
+can only be yanked). `cargo package --locked` runs in CI to catch packaging
+mistakes early.
 
 ## License
 

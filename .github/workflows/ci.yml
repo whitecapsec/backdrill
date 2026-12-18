@@ -62,6 +62,9 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/kopia-${KOPIA_VERSION}-linux-x64/kopia" /usr/local/bin/kopia
           kopia --version
       - run: cargo fmt --check
+      # The crates.io package must build from its own tarball (excludes must
+      # not drop a file the build needs).
+      - run: cargo package --locked
       - run: cargo clippy --all-targets -- -D warnings
       # Run as root so the Postgres check can drop privileges with runuser,
       # exactly as it does on a real backup host.

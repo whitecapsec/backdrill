@@ -48,11 +48,19 @@ Prebuilt static Linux binaries, systemd units and Kubernetes manifests: see
 the [demo audit pack](examples/demo/) built from real drills. To watch it
 work, see the captioned [demo videos](examples/videos/).
 
-From source:
+From crates.io, or from a checkout:
 
 ```bash
-cargo install --path .
+cargo install backdrill --locked
 ```
+
+```bash
+cargo install --path . --locked
+```
+
+`--locked` builds with the dependency versions we tested. The crate carries no
+signature of its own: for a verified install, use the signed release archives
+(see [docs/install.md](docs/install.md#1-download-and-verify)).
 
 ```bash
 backdrill keygen --out /etc/backdrill/runner.key
