@@ -21,6 +21,25 @@ file:
 Repository admins can bypass both, for emergencies and for the merge
 workaround above.
 
+## Publishing to crates.io
+
+The release workflow publishes stable tags to crates.io with
+[trusted publishing](https://crates.io/docs/trusted-publishing): no API token
+is stored in GitHub. One-time setup:
+
+1. **First version, by hand.** crates.io only lets a workflow publish crates
+   that already exist, so the very first release is yours: log in with your
+   own token (`cargo login`; never paste it into a chat or commit it), then
+   `cargo publish --locked` from a clean checkout of the release tag.
+2. **Trusted publisher.** On crates.io: the crate's Settings → Trusted
+   Publishing → add GitHub: repository `rootbid/backdrill`, workflow
+   `release.yml`, environment `crates-io`.
+3. **Environment.** In GitHub: Settings → Environments → New environment
+   `crates-io`, add yourself as a required reviewer, and limit deployment to
+   `v*` tags. A publish then waits for your approval.
+4. Add a second maintainer to the crate's owners (crates.io → Settings →
+   Owners) so one lost account cannot lock the project out of its own crate.
+
 ## Other settings
 
 | Setting | Where | Value |

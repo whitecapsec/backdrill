@@ -7,6 +7,16 @@ description = "Restore CI for backups: scheduled restore drills with assertions,
 license = "Apache-2.0"
 repository = "https://github.com/rootbid/backdrill"
 readme = "README.md"
+# The package is what `cargo install` builds: source, tests, the example
+# policy (embedded by `backdrill init`) and docs. Videos, CI files and
+# deployment manifests stay in the repository and the release archives.
+exclude = [
+  "/.github/",
+  "/deploy/",
+  "/examples/videos/",
+  "/deny.toml",
+  "/rustfmt.toml",
+]
 keywords = ["backup", "restore", "restic", "disaster-recovery", "attestation"]
 categories = ["command-line-utilities"]
 

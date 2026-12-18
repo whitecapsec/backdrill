@@ -72,6 +72,14 @@ Dockerfile).
 sudo install -m 0755 "backdrill-${VERSION}-${TARGET}/backdrill" /usr/local/bin/backdrill
 ```
 
+Or build it from [crates.io](https://crates.io/crates/backdrill) with a Rust
+toolchain (1.89 or newer). Crates are not signed, so prefer the verified
+archive above where you can:
+
+```bash
+cargo install backdrill --locked --root /usr/local
+```
+
 ```bash
 sudo apt-get install -y restic      # or: borgbackup (1.x)
 ```
